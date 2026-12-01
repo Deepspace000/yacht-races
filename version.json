@@ -1,0 +1,15 @@
+{
+ "version": "1.7.1",
+ "files": [
+  {
+   "name": "index.html",
+   "size": 1045163,
+   "sha256": "6d3938ef7c9097a34034fe593fdd497f86f358c6520045269bd198e86dc737fd"
+  },
+  {
+   "name": "title_bg.png",
+   "size": 2468436,
+   "sha256": "c103814ffb51e532e4975078eba3e5adc89e1b40402b2f2f6524f047f645bcd8"
+  }
+ ]
+}

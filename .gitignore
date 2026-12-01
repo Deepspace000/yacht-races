@@ -1,0 +1,6 @@
+# stray reference images dropped into the working folder
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.gif
