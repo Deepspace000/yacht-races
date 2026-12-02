@@ -3284,7 +3284,7 @@
         // Built by a script from the race organisers' routes and real place names.
         // This copy of the game's version: the Windows app's package.json and the
         // published version.json must say the same (prepare.js / manifest.js check)
-        const GAME_VERSION = '1.8.0';
+        const GAME_VERSION = '1.8.1';
 
         const LOCATIONS = {
             sydneyHobart: {
@@ -10278,26 +10278,30 @@
         // and slide it along with the camera; re-render only when the view zooms,
         // turns or tilts, `src` is replaced, `extraKey` changes, or the camera has
         // slid past the margin.
+        // The ground plane's projection (world metres -> iso units) for a view
+        function isoMat(ang, pitch) {
+            const c = Math.cos(ang), s = Math.sin(ang), p2 = pitch || 0.5;
+            return [c - s, -(s + c), p2 * (c + s), p2 * (c - s)]; // [a b; c d]
+        }
         function drawCachedSheet(LANDC, src, extraKey, render) {
-            const S = GAME.scale, M = 240, W = GAME.width + M * 2, H = GAME.height + M * 2;
-            const vkey = GAME.viewAngle.toFixed(4) + '|' + (GAME.viewPitch || 0.5).toFixed(4) + '|' + W + '|' + H + '|' + extraKey;
+            const S = GAME.scale, gw = GAME.width, gh = GAME.height;
+            const vkey = GAME.viewAngle.toFixed(4) + '|' + (GAME.viewPitch || 0.5).toFixed(4) + '|' + gw + '|' + gh + '|' + extraKey;
             const key = S.toFixed(5) + '|' + vkey;
-            // While a zoom is still easing in, stretch the last sheet rather than
-            // re-render the land (and every tree) on each frame of the ease.
-            if (LANDC.cv && LANDC.vkey === vkey && LANDC.masses === src && LANDC.key !== key) {
-                let tgt = GAME.targetScale === undefined ? S : GAME.targetScale, ratio = S / LANDC.S;
-                if (Math.abs(tgt - S) / S > 0.003 && ratio > 0.86 && ratio < 1.6) {
-                    let ox = (LANDC.cx - GAME.camera.x) * S + GAME.width / 2 - (W / 2) * ratio;
-                    let oy = (LANDC.cy - GAME.camera.y) * S + GAME.height / 2 - (H / 2) * ratio;
-                    if (ox <= 0 && oy <= 0 && ox + W * ratio >= GAME.width && oy + H * ratio >= GAME.height) {
-                        CTX.save();
-                        CTX.setTransform(1, 0, 0, 1, 0, 0);
-                        CTX.imageSmoothingEnabled = true;
-                        CTX.drawImage(LANDC.cv, ox, oy, W * ratio, H * ratio);
-                        CTX.restore();
-                        return;
-                    }
-                }
+            // Is the view on the move (turning, tilting or zooming)? While it is, the
+            // last sheet is carried along by the exact transform between the two views
+            // (the sea and its tints are flat, so they line up perfectly) instead of
+            // re-rendering every frame. The first time a turn outgrows the sheet, one
+            // oversized sheet is rendered that lasts the rest of the turn; when the
+            // view settles a fresh sheet is rendered and cross-faded in.
+            const now = performance.now(), mv = GAME.viewAngle.toFixed(5) + '|' + (GAME.viewPitch || 0.5).toFixed(5) + '|' + S.toFixed(5);
+            if (LANDC.mv !== mv) { LANDC.mv = mv; LANDC.moveT = now; }
+            const tv = GAME.viewAngle.toFixed(5) + '|' + (GAME.viewPitch || 0.5).toFixed(5);
+            if (LANDC.tv !== tv) { LANDC.tv = tv; LANDC.turnT = now; }
+            const moving = now - (LANDC.moveT || 0) < 220, turning = now - (LANDC.turnT || 0) < 220;
+            const same = LANDC.cv && LANDC.masses === src && LANDC.gw === gw && LANDC.gh === gh && LANDC.extra === extraKey;
+            if (same && LANDC.key !== key && moving) {
+                const ratio = S / LANDC.S;
+                if (ratio > 0.7 && ratio < 1.5 && carrySheet(LANDC, 1)) return;
             }
             // track how the camera is drifting (following a yacht), so a fresh sheet
             // can be laid out ahead of it and last nearly twice as long
@@ -10306,14 +10310,25 @@
                 LANDC.vy = (LANDC.vy || 0) * 0.95 + (GAME.camera.y - LANDC.ly) * 0.05;
             }
             LANDC.lx = GAME.camera.x; LANDC.ly = GAME.camera.y;
+            const Mc = LANDC.M || 240;
             let dx = (LANDC.cx - GAME.camera.x) * S, dy = (LANDC.cy - GAME.camera.y) * S;
-            if (!LANDC.cv || LANDC.key !== key || LANDC.masses !== src || Math.abs(dx) > M - 2 || Math.abs(dy) > M - 2) {
-                let lead = Math.hypot(LANDC.vx || 0, LANDC.vy || 0) * S, ox = 0, oy = 0;
-                // lead the sheet 0.7·M screen px ahead (k already has the 1/S in it —
-                // dividing by S again pushed it past the margin below 0.7× zoom and
-                // re-rendered the whole land layer every frame)
+            if (!LANDC.cv || LANDC.key !== key || LANDC.masses !== src || Math.abs(dx) > Mc - 2 || Math.abs(dy) > Mc - 2) {
+                // a big sheet while the view turns (it has to cover the screen at any
+                // angle), the usual 240 px margin otherwise
+                const M = turning ? Math.ceil(Math.hypot(gw, gh) / 2 - Math.min(gw, gh) / 2 + 60) : 240;
+                const W = gw + M * 2, H = gh + M * 2;
+                let lead = moving ? 0 : Math.hypot(LANDC.vx || 0, LANDC.vy || 0) * S, ox = 0, oy = 0;
+                // lead the sheet 0.7·M screen px ahead
                 if (lead > 0.05) { const k = (M * 0.7) / lead; ox = (LANDC.vx || 0) * k; oy = (LANDC.vy || 0) * k; }
                 const ccx = GAME.camera.x + ox, ccy = GAME.camera.y + oy;
+                // a settling view keeps the old sheet to fade out from
+                const fade = same && !moving && LANDC.key !== key;
+                if (fade) {
+                    const old = LANDC.old || {};
+                    LANDC.old = { cv: LANDC.cv, ctx: LANDC.ctx, S: LANDC.S, cx: LANDC.cx, cy: LANDC.cy, ang: LANDC.ang, pitch: LANDC.pitch, W: LANDC.W, H: LANDC.H };
+                    LANDC.cv = old.cv || null; LANDC.ctx = old.ctx || null;
+                    LANDC.fadeT = now;
+                } else LANDC.fadeT = 0;
                 if (!LANDC.cv) { LANDC.cv = document.createElement('canvas'); LANDC.ctx = LANDC.cv.getContext('2d'); }
                 if (LANDC.cv.width !== W || LANDC.cv.height !== H) { LANDC.cv.width = W; LANDC.cv.height = H; }
                 const c = LANDC.ctx, real = CTX;
@@ -10327,12 +10342,45 @@
                     render(M, W, H);
                 } finally { CTX = real; GAME.camera.x = camX; GAME.camera.y = camY; }
                 LANDC.key = key; LANDC.vkey = vkey; LANDC.S = S; LANDC.cx = ccx; LANDC.cy = ccy; LANDC.masses = src;
+                LANDC.ang = GAME.viewAngle; LANDC.pitch = GAME.viewPitch || 0.5; LANDC.W = W; LANDC.H = H; LANDC.M = M;
+                LANDC.gw = gw; LANDC.gh = gh; LANDC.extra = extraKey;
                 dx = (ccx - GAME.camera.x) * S; dy = (ccy - GAME.camera.y) * S;
+                if (moving) { carrySheet(LANDC, 1); return; }
             }
+            const fa = LANDC.fadeT ? (now - LANDC.fadeT) / 260 : 1;
+            if (fa < 1 && LANDC.old) carrySheet(LANDC.old, 1);
             CTX.save();
             CTX.setTransform(1, 0, 0, 1, 0, 0);
-            CTX.drawImage(LANDC.cv, Math.round(dx) - M, Math.round(dy) - M);
+            if (fa < 1) CTX.globalAlpha = Math.max(0, fa);
+            CTX.drawImage(LANDC.cv, Math.round(dx) - LANDC.M, Math.round(dy) - LANDC.M);
             CTX.restore();
+        }
+        // Draw a cached sheet into the current view by the exact transform between
+        // the view it was rendered in and this one; false if it no longer covers
+        // the screen.
+        function carrySheet(sh, alpha) {
+            const S = GAME.scale, W = sh.W, H = sh.H;
+            const A0 = isoMat(sh.ang, sh.pitch), A1 = isoMat(GAME.viewAngle, GAME.viewPitch);
+            const det = A0[0] * A0[3] - A0[1] * A0[2];
+            const I0 = [A0[3] / det, -A0[1] / det, -A0[2] / det, A0[0] / det];
+            const R = [A1[0] * I0[0] + A1[1] * I0[2], A1[0] * I0[1] + A1[1] * I0[3], A1[2] * I0[0] + A1[3] * I0[2], A1[2] * I0[1] + A1[3] * I0[3]];
+            const k = S / sh.S, L = [R[0] * k, R[1] * k, R[2] * k, R[3] * k];
+            const rc = [R[0] * sh.cx + R[1] * sh.cy, R[2] * sh.cx + R[3] * sh.cy];
+            const e = S * (rc[0] - GAME.camera.x) + GAME.width / 2 - (L[0] * W / 2 + L[1] * H / 2);
+            const f = S * (rc[1] - GAME.camera.y) + GAME.height / 2 - (L[2] * W / 2 + L[3] * H / 2);
+            const dL = L[0] * L[3] - L[1] * L[2];
+            if (Math.abs(dL) < 1e-6) return false;
+            for (const sc of [[0, 0], [GAME.width, 0], [0, GAME.height], [GAME.width, GAME.height]]) {
+                const ux = sc[0] - e, uy = sc[1] - f, qx = (L[3] * ux - L[1] * uy) / dL, qy = (-L[2] * ux + L[0] * uy) / dL;
+                if (qx < -1 || qy < -1 || qx > W + 1 || qy > H + 1) return false;
+            }
+            CTX.save();
+            CTX.setTransform(L[0], L[2], L[1], L[3], e, f);
+            CTX.imageSmoothingEnabled = true;
+            CTX.globalAlpha = alpha;
+            CTX.drawImage(sh.cv, 0, 0);
+            CTX.restore();
+            return true;
         }
 
         // ==================================================================
@@ -15875,6 +15923,11 @@
             return GAME._paperPat;
         }
 
+        function mixHex(a, b, t) {
+            const h = (s) => [1, 3, 5].map(i => parseInt(s.slice(i, i + 2), 16));
+            const A = h(a), B = h(b);
+            return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join('');
+        }
         function drawChartMap() {
             CTX.lineCap = 'round';
             CTX.lineJoin = 'round';
@@ -15883,13 +15936,11 @@
             CTX.save();
             CTX.setTransform(1, 0, 0, 1, 0, 0); // Reset to Identity (Pixels)
 
-            let grd = CTX.createRadialGradient(GAME.width / 2, GAME.height / 2, GAME.height * 0.2, GAME.width / 2, GAME.height / 2, GAME.height * 0.8);
-            // DEEP WATER (Background) — palette follows the chosen location
+            // DEEP WATER — palette follows the chosen location. One even colour: a
+            // gradient pinned to the screen made the sea seem to shift under the
+            // chart whenever the view moved.
             let wc = GAME.waterColors || ['#1e6ad2', '#1850b8', '#163a80'];
-            grd.addColorStop(0, wc[0]);
-            grd.addColorStop(1, wc[1]);
-
-            CTX.fillStyle = grd;
+            CTX.fillStyle = GAME._seaMixKey === wc.join() ? GAME._seaMix : (GAME._seaMixKey = wc.join(), GAME._seaMix = mixHex(wc[0], wc[1], 0.55));
             CTX.fillRect(0, 0, GAME.width, GAME.height);
             CTX.restore();
 
@@ -16281,21 +16332,36 @@
             // made a followed boat look becalmed — the water never streamed past it).
             // Offsetting the pattern by the camera at the world scroll rate makes the
             // textured surface slide past, so the fleet reads as actually moving.
-            let tile = 256;
-            let ox = -(GAME.camera.x * GAME.scale) % tile;
-            let oy = -(GAME.camera.y * GAME.scale) % tile;
-            let w = GAME.width + tile * 2, h = GAME.height + tile * 2;
-            CTX.setTransform(1, 0, 0, 1, ox, oy);
-            // overlay gives tooth on light tones; a soft-light pass adds it back on the
-            // darker greens where overlay compresses the contrast
-            CTX.globalCompositeOperation = 'overlay';
-            CTX.globalAlpha = 0.8;
-            CTX.fillStyle = pap;
-            CTX.fillRect(-tile, -tile, w, h);
-            CTX.globalCompositeOperation = 'soft-light';
-            CTX.globalAlpha = 0.5;
-            CTX.fillStyle = pap;
-            CTX.fillRect(-tile, -tile, w, h);
+            // The grain is printed on the chart itself, so it is laid on the ground
+            // plane: it pans, turns and tilts exactly with the sea and islands and
+            // never slides across them. Zooming would blow it up or shrink it to
+            // nothing, so two sizes an octave apart are cross-faded to keep the
+            // grain about the same size on screen.
+            const S = GAME.scale, A = isoMat(GAME.viewAngle, GAME.viewPitch);
+            const ex = GAME.width / 2 - S * GAME.camera.x, ey = GAME.height / 2 - S * GAME.camera.y;
+            const kt = 1 / (S * 1.414), l2 = Math.log2(kt), k0 = Math.pow(2, Math.floor(l2)), w1 = l2 - Math.floor(l2);
+            const inv = (a, b, c, d) => { const dt = a * d - b * c; return [d / dt, -b / dt, -c / dt, a / dt]; };
+            const layer = (k, alpha) => {
+                if (alpha < 0.02) return;
+                const a = S * A[0] * k, b = S * A[1] * k, c = S * A[2] * k, d = S * A[3] * k;
+                CTX.setTransform(a, c, b, d, ex, ey);
+                // the screen, in pattern space, to fill
+                const I = inv(a, b, c, d);
+                let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+                for (const q of [[0, 0], [GAME.width, 0], [0, GAME.height], [GAME.width, GAME.height]]) {
+                    const ux = q[0] - ex, uy = q[1] - ey, px = I[0] * ux + I[1] * uy, py = I[2] * ux + I[3] * uy;
+                    x0 = Math.min(x0, px); x1 = Math.max(x1, px); y0 = Math.min(y0, py); y1 = Math.max(y1, py);
+                }
+                // overlay gives tooth on light tones; a soft-light pass adds it back on
+                // the darker greens where overlay compresses the contrast
+                CTX.fillStyle = pap;
+                CTX.globalCompositeOperation = 'overlay'; CTX.globalAlpha = 0.8 * alpha;
+                CTX.fillRect(x0, y0, x1 - x0, y1 - y0);
+                CTX.globalCompositeOperation = 'soft-light'; CTX.globalAlpha = 0.5 * alpha;
+                CTX.fillRect(x0, y0, x1 - x0, y1 - y0);
+            };
+            layer(k0, 1 - w1);
+            layer(k0 * 2, w1);
             // warm wash is a flat tint — keep it screen-locked, no motion needed
             CTX.setTransform(1, 0, 0, 1, 0, 0);
             CTX.globalCompositeOperation = 'soft-light';
