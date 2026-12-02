@@ -3284,7 +3284,7 @@
         // Built by a script from the race organisers' routes and real place names.
         // This copy of the game's version: the Windows app's package.json and the
         // published version.json must say the same (prepare.js / manifest.js check)
-        const GAME_VERSION = '1.7.1';
+        const GAME_VERSION = '1.8.0';
 
         const LOCATIONS = {
             sydneyHobart: {
@@ -7977,6 +7977,32 @@
                     // each pier, and always keeping ≥1 km off the racing yachts underway.
                     let spd = this.cruiseSpeed * GAME.speedUnit * dt;
                     const angDiff = (from, to) => { let a = to - from; while (a > Math.PI) a -= 2 * Math.PI; while (a < -Math.PI) a += 2 * Math.PI; return a; };
+                    if (this.type === 'ferry' && this.route) {
+                        // A SCHEDULED FERRY: out of its berth, along the route, into the
+                        // berth at the far end; a while alongside loading, then back.
+                        const R = this.route, L = R.len, vmax = this.cruiseSpeed * GAME.speedUnit;
+                        if (this.dockUntil && GAME.time < this.dockUntil) { this.vel = new Vector2(0, 0); return; }
+                        this.dockUntil = 0;
+                        const toGo = this.rdir > 0 ? L - this.rs : this.rs, done = this.rdir > 0 ? this.rs : L - this.rs;
+                        let f = Math.max(0.08, Math.min(1, toGo / 340, (done + 25) / 260));
+                        // slow right down for racing yachts in the way
+                        const ahead = pointAt(R.pts, Math.max(0, Math.min(L, this.rs + this.rdir * 160)));
+                        for (const b of GAME.boats) if (Math.hypot(b.pos.x - ahead.x, b.pos.y - ahead.y) < 240 || this.pos.dist(b.pos) < 140) { f = Math.min(f, 0.1); break; }
+                        this.fsp = this.fsp || 0;
+                        this.fsp += Math.max(-vmax * 0.02 * dt, Math.min(vmax * 0.006 * dt, f * vmax - this.fsp));
+                        this.rs += this.rdir * this.fsp * dt;
+                        if (this.rs >= L || this.rs <= 0) {
+                            this.rs = Math.max(0, Math.min(L, this.rs)); this.rdir = -this.rdir; this.fsp = 0;
+                            this.dockUntil = GAME.time + 900 + Math.random() * 900;
+                        }
+                        const at = pointAt(R.pts, this.rs);
+                        this.pos.x = at.x; this.pos.y = at.y;
+                        const want = at.dir + (this.rdir > 0 ? 0 : Math.PI);
+                        this.heading += angDiff(this.heading, want) * Math.min(1, 0.03 * dt);
+                        this.vel = new Vector2(Math.cos(this.heading), Math.sin(this.heading)).mult(this.fsp * dt);
+                        if (this.fsp > vmax * 0.3 && Math.random() < 0.5) GAME.particles.push({ x: this.pos.x - Math.cos(this.heading) * 24, y: this.pos.y - Math.sin(this.heading) * 24, vx: (Math.random() - 0.5), vy: (Math.random() - 0.5), size: 3, life: 16 + Math.random() * 12 });
+                        return;
+                    }
                     const pickPort = (exclude) => {
                         let ports = GAME.islands.filter(i => i.radius > 500 && i !== exclude);
                         if (!ports.length) return null;
@@ -8587,6 +8613,53 @@
             }
         }
 
+        // FERRY ROUTES: each island town's ferry berth is joined to the nearest
+        // town or two on another island by a route that keeps to water at least
+        // a few metres deep (detouring round headlands and islands on the way).
+        let FERRY_BUDGET = 0;
+        function ferrySeaClear(a, b) {
+            const L = Math.hypot(b.x - a.x, b.y - a.y), k = Math.max(1, Math.ceil(L / 45));
+            for (let i = 0; i <= k; i++) {
+                if (--FERRY_BUDGET < 0) return false;
+                if (waterDepthAt(a.x + (b.x - a.x) * i / k, a.y + (b.y - a.y) * i / k) < 3.5) return false;
+            }
+            return true;
+        }
+        function ferryPath(a, b, depth) {
+            if (ferrySeaClear(a, b)) return [b];
+            if (depth <= 0 || FERRY_BUDGET < 0) return null;
+            const L = Math.hypot(b.x - a.x, b.y - a.y) || 1, mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2, nx = -(b.y - a.y) / L, ny = (b.x - a.x) / L;
+            for (let k = 1; k <= 9; k++) for (const sg of [1, -1]) {
+                const off = sg * k * Math.max(250, L * 0.12), m = { x: mx + nx * off, y: my + ny * off };
+                if (waterDepthAt(m.x, m.y) < 8) continue;
+                const left = ferryPath(a, m, depth - 1); if (!left) continue;
+                const right = ferryPath(m, b, depth - 1); if (!right) continue;
+                return left.concat(right);
+            }
+            return null;
+        }
+        function buildFerryRoutes() {
+            const ports = GAME.islands.filter(i => i.townData && i.townData.ferryBerth && i.mass);
+            const routes = [], seen = new Set();
+            for (const a of ports) {
+                const others = ports.filter(b => b !== a && b.mass !== a.mass).map(b => ({ b: b, d: Math.hypot(b.pos.x - a.pos.x, b.pos.y - a.pos.y) })).sort((p2, q) => p2.d - q.d).slice(0, a.townData.big ? 2 : 1);
+                for (const o of others) {
+                    if (o.d > 30000) continue;
+                    const ia = GAME.islands.indexOf(a), ib = GAME.islands.indexOf(o.b), id = Math.min(ia, ib) + '-' + Math.max(ia, ib);
+                    if (seen.has(id)) continue;
+                    seen.add(id);
+                    const A = a.townData.ferryBerth, B = o.b.townData.ferryBerth;
+                    FERRY_BUDGET = 250000;
+                    const mid = ferryPath(A.out, B.out, 3);
+                    if (!mid) continue;
+                    let pts = [{ x: A.x, y: A.y }, { x: A.out.x, y: A.out.y }].concat(mid.map(q => ({ x: q.x, y: q.y })), [{ x: B.x, y: B.y }]);
+                    pts = resampleLine(chaikin(pts, 2, true), 25);
+                    routes.push({ pts: pts, len: polyLen(pts), a: a, b: o.b });
+                    if (routes.length >= 6) return routes;
+                }
+            }
+            return routes;
+        }
         function spawnSupportFleet() {
             GAME.support = [];
             GAME.rescue = null;
@@ -8624,7 +8697,17 @@
                 let a = Math.random() * Math.PI * 2, off = isl.radius + 600 + Math.random() * 1600;
                 return [isl.pos.x + Math.cos(a) * off, isl.pos.y + Math.sin(a) * off, isl];
             };
-            let traffic = ['fishing', 'fishing', 'fishing', 'cruiser', 'cruiser', 'ferry', 'ferry'];
+            // the scheduled ferries, one on each route
+            const routes = buildFerryRoutes();
+            for (const R of routes) {
+                const v = new SupportCraft('ferry', R.pts[0].x, R.pts[0].y);
+                v.route = R; v.rdir = Math.random() < 0.5 ? 1 : -1; v.rs = Math.random() * R.len;
+                const at = pointAt(R.pts, v.rs);
+                v.pos.x = at.x; v.pos.y = at.y; v.heading = at.dir + (v.rdir > 0 ? 0 : Math.PI);
+                v.fsp = v.cruiseSpeed * GAME.speedUnit * 0.8;
+                GAME.support.push(v);
+            }
+            let traffic = routes.length ? ['fishing', 'fishing', 'fishing', 'cruiser', 'cruiser'] : ['fishing', 'fishing', 'fishing', 'cruiser', 'cruiser', 'ferry', 'ferry'];
             for (let t of traffic) {
                 let s = startNearPort();
                 let v = new SupportCraft(t, s[0], s[1]);
@@ -10173,6 +10256,7 @@
                 drawGrass(vis);
                 drawTrees(vis, M, W, H, sun);
                 for (const isl of GAME.islands) if (isl.townData && vis.includes(isl.mass)) drawTown(isl, 'static', M, sun);
+                for (const isl of GAME.islands) if (isl.camp && vis.includes(isl.mass)) drawCamp(isl.camp, M, sun);
             });
         }
         // Every island's shallows, printed on the water, are a sheet of their own:
@@ -10948,7 +11032,8 @@
             // ---- THE MARINA: a basin behind a rock breakwater along the shore from
             //      the pier, rows of pontoons full of yachts and motor boats ----
             let inMarina = () => false;
-            if (big) {
+            {
+                const MW = big ? 96 : 54, ML = big ? 74 : 46;
                 const sides = rnd() < 0.5 ? [1, -1] : [-1, 1];
                 outer: for (const vo of [0, 12]) for (const dir of sides) for (const want of [150, 190, 120, 230, 90, 280]) {
                     let acc = 0, prev = Lp[bi], k = 1, cp = null;
@@ -10958,7 +11043,7 @@
                         if (acc >= want) { cp = q; break; }
                     }
                     if (!cp) continue;
-                    const vx = cp.nx, vy = cp.ny, ux = -vy, uy = vx, W = 96, Ld = 74;
+                    const vx = cp.nx, vy = cp.ny, ux = -vy, uy = vx, W = MW, Ld = ML;
                     const at0 = (s, v) => ({ x: cp.x + ux * s + vx * v, y: cp.y + uy * s + vy * v }), at = (s, v) => at0(s, v + vo);
                     let ok = true;
                     for (let s = -W / 2; s <= W / 2 && ok; s += 12) for (let v = 9; v <= Ld + 8 && ok; v += 9) {
@@ -10976,7 +11061,8 @@
                     // a walkway along the shore, spines out from it, fingers off the spines
                     Mn.walk = [at(-W / 2 + 4, 7), at(W / 2 - 4, 7)];
                     const hull = (s, v, ang, type) => { const q = at(s, v); const b = mkBoat(q.x, q.y, ang, type); return b; };
-                    for (const s0 of [-W / 2 + 16, 0, W / 2 - 16]) {
+                    Mn.pump = at(W / 2 - 7, 7); // the pump-out berth at the end of the walkway
+                    for (const s0 of (big ? [-W / 2 + 16, 0, W / 2 - 16] : [0])) {
                         const v1 = Ld - 10;
                         Mn.spines.push([at(s0, 7), at(s0, v1)]);
                         for (let v = 12; v < v1 - 2; v += 5.2) for (const side of [1, -1]) {
@@ -10998,7 +11084,7 @@
                         const q = at0(-W / 2 + (W * 0.55) * i / 4, -6 - 26 * j / 3);
                         if (!good(q.x, q.y) || mass.liftAt(q.x, q.y) !== flat0) yok = false;
                     }
-                    if (yok) {
+                    if (yok && big) {
                         T.yards.push({ pts: yd, lz: flat0, cx: (yd[0].x + yd[2].x) / 2, cy: (yd[0].y + yd[2].y) / 2 });
                         reserved.push(yd);
                         for (let s = -W / 2 + 5; s < W * 0.05 - 4; s += 5.5) if (rnd() < 0.7) {
@@ -11013,6 +11099,85 @@
                     break outer;
                 }
             }
+            // ---- THE BOAT RAMP: a concrete slip down the beach into the water,
+            //      a car and trailer waiting at the top ----
+            T.ramps = [];
+            {
+                const cands = [];
+                for (const dir of [1, -1]) { let acc = 0, prev = Lp[bi]; for (let k = 1; k < n / 3; k++) { const q = Lp[((bi + dir * k) % n + n) % n]; acc += Math.hypot(q.x - prev.x, q.y - prev.y); prev = q; if (acc > 650) break; if (acc > 45) cands.push(q); } }
+                for (let tries = 0; tries < 160 && !T.ramps.length && cands.length; tries++) {
+                    const q = cands[Math.floor(rnd() * cands.length)], ang = Math.atan2(q.ny, q.nx), ca = Math.cos(ang), sa = Math.sin(ang), easy = tries > 70;
+                    const len0 = mass.beachW + 8, top = { x: q.x - ca * len0, y: q.y - sa * len0 }, toe = { x: q.x + ca * 14, y: q.y + sa * 14 };
+                    if (!(easy ? onLand(top.x, top.y) : good(top.x, top.y)) || mass.isLand(toe.x, toe.y) || (!easy && mass.zAt(toe.x, toe.y) > -0.5) || (!easy && mass.rockAt(q.x, q.y) > 0.5)) continue;
+                    if (inMarina(q.x, q.y) || segDist(q.x, q.y, root.x, root.y, root.x + pc * plen, root.y + ps * plen) < 34) continue;
+                    const lz0 = mass.liftAt(top.x, top.y);
+                    T.ramps.push({ x: q.x, y: q.y, ang: ang, len0: len0, len1: 14, hw: 2.6, lz: lz0 });
+                    const W2 = (a2, o) => ({ x: q.x + ca * a2 - sa * o, y: q.y + sa * a2 + ca * o });
+                    reserved.push([W2(-len0 - 20, -6), W2(-len0 - 20, 6), W2(2, 6), W2(2, -6)]);
+                    const tr = W2(-len0 - 5, 0), car = W2(-len0 - 11, 0);
+                    if (good(tr.x, tr.y) && good(car.x, car.y)) {
+                        const b = mkBoat(tr.x, tr.y, ang, rnd() < 0.6 ? 'motor' : 'dinghy');
+                        b.len = Math.min(b.len, 6.5); b.lz = mass.liftAt(tr.x, tr.y) + 0.7; b.cradle = true;
+                        T.yardBoats.push(b);
+                        T.parked.push({ x: car.x, y: car.y, ang: ang + Math.PI, col: pick(CAR_COLS), lz: mass.liftAt(car.x, car.y) });
+                    }
+                }
+            }
+            // ---- THE HARBOUR (towns): a stone mole with an arm across its head,
+            //      fishing boats along the inside, the ferry berth on the outside,
+            //      and the ferry's queueing lanes and terminal ashore ----
+            T.harbour = null;
+            if (big || !T.marina) {
+                outerH: for (const dir of (rnd() < 0.5 ? [1, -1] : [-1, 1])) for (const want of [170, 220, 130, 270, 320, 380]) {
+                    let acc = 0, prev = Lp[bi], cp = null;
+                    for (let k = 1; k < n / 3; k++) { const q = Lp[((bi + dir * k) % n + n) % n]; acc += Math.hypot(q.x - prev.x, q.y - prev.y); prev = q; if (acc >= want) { cp = q; break; } }
+                    if (!cp) continue;
+                    const vx = cp.nx, vy = cp.ny, ux = -vy, uy = vx, at = (s, v) => ({ x: cp.x + ux * s + vx * v, y: cp.y + uy * s + vy * v });
+                    let Lm = 40;
+                    while (Lm < 150 && mass.zAt(at(0, Lm).x, at(0, Lm).y) > (big ? -4.5 : -2.5)) Lm += 6;
+                    if (Lm >= 150) continue;
+                    const hs = ((sb.x - cp.x) * ux + (sb.y - cp.y) * uy) > 0 ? 1 : -1; // the basin lies toward the town
+                    let ok = true;
+                    for (let v = 16; v <= Lm + 40 && ok; v += 8) for (const s of [-hs * 34, -hs * 16, 0, hs * 20, hs * 44]) { const q = at(s, v); if (mass.isLand(q.x, q.y)) ok = false; }
+                    if (!ok) continue;
+                    const mid = at(hs * 18, Lm * 0.6);
+                    if (inMarina(mid.x, mid.y) || (T.marina && Math.hypot(T.marina.cx - mid.x, T.marina.cy - mid.y) < 150)) continue;
+                    if (segDist(mid.x, mid.y, root.x, root.y, root.x + pc * plen, root.y + ps * plen) < 80) continue;
+                    if (T.ramps.some(r2 => Math.hypot(r2.x - mid.x, r2.y - mid.y) < 70)) continue;
+                    const H = { ux: ux, uy: uy, vx: vx, vy: vy, hs: hs, Lm: Lm, cx: mid.x, cy: mid.y, hw: big ? 5.5 : 4, mole: [at(0, -4), at(0, Lm), at(hs * (big ? 44 : 30), Lm)], bollards: [] };
+                    for (let v = 8; v < Lm; v += 9) H.bollards.push(at(hs * (H.hw - 0.8), v), at(-hs * (H.hw - 0.8), v));
+                    const along = Math.atan2(vy, vx);
+                    for (let v = 18; v < Lm - 10; v += 13) { if (rnd() < 0.25) continue; const q = at(hs * (H.hw + 2.9), v); T.berths.push(mkBoat(q.x, q.y, along + (rnd() < 0.5 ? 0 : Math.PI), rnd() < 0.75 ? 'fishing' : 'motor')); }
+                    for (let s = 14; s < 40; s += 12) { if (rnd() < 0.4) continue; const q = at(hs * s, Lm - (H.hw + 2.9)); T.berths.push(mkBoat(q.x, q.y, Math.atan2(uy * hs, ux * hs), 'fishing')); }
+                    const fb = at(-hs * 1.5, Lm + 26), fo = at(-hs * 1.5, Lm + 200); // stern-to at the head of the mole
+                    H.ferry = { x: fb.x, y: fb.y, ang: along, out: fo };
+                    // queueing lanes and terminal ashore
+                    const bw0 = mass.beachW;
+                    const lot = [at(-hs * 10, -bw0 - 10), at(-hs * 46, -bw0 - 10), at(-hs * 46, -bw0 - 34), at(-hs * 10, -bw0 - 34)];
+                    const l0 = mass.liftAt((lot[0].x + lot[2].x) / 2, (lot[0].y + lot[2].y) / 2);
+                    let lok = true;
+                    for (let i = 0; i <= 4 && lok; i++) for (let j = 0; j <= 3 && lok; j++) { const q = at(-hs * (10 + 36 * i / 4), -bw0 - 10 - 24 * j / 3); if (!good(q.x, q.y) || mass.liftAt(q.x, q.y) !== l0) lok = false; }
+                    if (lok && big) {
+                        T.yards.push({ pts: lot, lz: l0, cx: (lot[0].x + lot[2].x) / 2, cy: (lot[0].y + lot[2].y) / 2, lanes: { a: at(-hs * 10, -bw0 - 10), u: { x: -ux * hs, y: -uy * hs }, v: { x: -vx, y: -vy } } });
+                        reserved.push(lot);
+                        for (let row = 0; row < 3; row++) for (let k = 0; k < 7; k++) {
+                            if (rnd() < 0.4) continue;
+                            const q = at(-hs * (14 + k * 4.6), -bw0 - 15 - row * 7.5);
+                            T.parked.push({ x: q.x, y: q.y, ang: along, col: pick(CAR_COLS), lz: l0 });
+                        }
+                        H.term = at(-hs * 58, -bw0 - 22);
+                    }
+                    T.harbour = H;
+                    break outerH;
+                }
+            }
+            {
+                const im0 = inMarina;
+                inMarina = (px, py) => im0(px, py) || (!!T.harbour && Math.hypot(px - T.harbour.cx, py - T.harbour.cy) < 120) || T.ramps.some(r2 => Math.hypot(px - r2.x, py - r2.y) < 30);
+            }
+            // where the ferry calls: the harbour's berth, or else the head of the pier
+            T.ferryBerth = T.harbour ? T.harbour.ferry : { x: root.x + pc * (pier.len + 24), y: root.y + ps * (pier.len + 24), ang: pa, out: { x: root.x + pc * (pier.len + 200), y: root.y + ps * (pier.len + 200) } };
+            T.big = big;
             // boats swinging on moorings out in the bay
             const wantM = big ? 8 + Math.floor(rnd() * 7) : 3 + Math.floor(rnd() * 3);
             for (let k = 0; k < wantM * 14 && T.moorings.length < wantM; k++) {
@@ -11267,6 +11432,10 @@
                     for (const s of [-0.5, 0.5]) { if (rnd() < 0.4) continue; const q = W2(-2.3, s * hd); T.benches.push({ x: q.x, y: q.y, lz: l0, ang: a.dir + Math.PI / 2 }); }
                 }
             }
+            if (T.harbour && T.harbour.term) {
+                const o = T.harbour.term, ang = Math.atan2(T.harbour.uy, T.harbour.ux);
+                if (fitsAt(o.x, o.y, ang, 9, 6)) mkB('kiosk', { w: 18, d: 12, st: 2, fh: 3.4, roof: 'flat', set: 2, sign: 'FERRY' }, o.x, o.y, ang, 1, '#eef2f5', pick(FLAT_ROOFS)).awning = null;
+            }
             // the marina office stands on the corner of the boatyard
             if (T.marina && T.marina.office) {
                 const o = T.marina.office, ang = Math.atan2(T.marina.uy, T.marina.ux);
@@ -11322,8 +11491,8 @@
                 }
             }
             const drivable = T.streets.map((s, i) => i).filter(i => T.streets[i].kind !== 'back');
-            const nMove = drivable.length ? (big ? 3 + Math.floor(rnd() * 4) : 1) : 0;
-            for (let k = 0; k < nMove; k++) T.movers.push({ si: pick(drivable), v: (6 + rnd() * 6) / 60, o: rnd() * 5000, col: pick(CAR_COLS) });
+            const nMove = drivable.length ? (big ? 6 + Math.floor(rnd() * 4) : 2) : 0;
+            for (let k = 0; k < nMove; k++) T.movers.push({ si: pick(drivable), v: (6 + rnd() * 6) / 60, h: rnd(), seed: 1 + Math.floor(rnd() * 2147483000), col: pick(CAR_COLS) });
             // STREET LIGHTS along the main roads
             for (const S of T.streets) {
                 if (S.kind === 'back' || S.kind === 'lane') continue;
@@ -11425,6 +11594,76 @@
                     const px = bx + (fx - bx) * kk, py = by + (fy - by) * kk, si = rnd() < 0.25 ? 1 : (rnd() < 0.3 ? 2 : 0), r = si === 2 ? 1.3 + rnd() * 0.5 : 1.6 + rnd() * 0.9;
                     if (!good(px, py) || T.buildings.some(b => Math.hypot(b.x - px, b.y - py) < Math.min(b.hw, b.hd) + 0.8) || T.trees.some(t => Math.hypot(t.x - px, t.y - py) < 3.5) || T.pools.some(q => Math.hypot(q.x - px, q.y - py) < 6)) continue;
                     addTree(px, py, si, r);
+                }
+            }
+            // ---- UTILITIES, out past the houses on their own tracks: the power
+            //      station (diesel generators, fuel tanks, stacks) with its line of
+            //      poles into town, the sewage works, the rubbish tip, the water
+            //      tower, a solar farm; and wind turbines up on the high ground ----
+            T.works = []; T.tracks = []; T.poles = []; T.turbines = [];
+            {
+                const nearestStreetPt = (px, py) => { let best = null, bd = Infinity; for (const s of T.streets) for (const q of s.pts) { const d = Math.hypot(q.x - px, q.y - py); if (d < bd) { bd = d; best = q; } } return best; };
+                const addTrack = (a, b) => {
+                    const L = Math.hypot(b.x - a.x, b.y - a.y), k = Math.max(2, Math.ceil(L / 10)), pts = [];
+                    if (L > 700) return null;
+                    for (let i = 0; i <= k; i++) {
+                        const px = a.x + (b.x - a.x) * i / k, py = a.y + (b.y - a.y) * i / k;
+                        if (!onLand(px, py)) return null;
+                        if (i < k - 1 && T.buildings.some(bb => Math.hypot(bb.x - px, bb.y - py) < bb.rr + 2)) return null;
+                        pts.push({ x: px, y: py, lz: mass.liftAt(px, py) });
+                    }
+                    T.tracks.push(pts);
+                    return pts;
+                };
+                const placeWorks = (kind, w, d, minR, maxR) => {
+                    for (let tries = 0; tries < 240; tries++) {
+                        if (tries === 110) { maxR *= 1.8; minR *= 0.7; w *= 0.8; d *= 0.8; }
+                        const a = inA + (rnd() - 0.5) * (tries < 110 ? 3.0 : 6.2), rr = minR + rnd() * (maxR - minR), cx = tp.x + Math.cos(a) * rr, cy = tp.y + Math.sin(a) * rr;
+                        const ang = a + (rnd() - 0.5) * 0.6, ca = Math.cos(ang), sa = Math.sin(ang), l0 = mass.liftAt(cx, cy);
+                        let ok = true;
+                        for (let i = 0; i <= 4 && ok; i++) for (let j = 0; j <= 3 && ok; j++) {
+                            const lx = (i / 4 - 0.5) * (w + 6), ly = (j / 3 - 0.5) * (d + 6), px = cx + lx * ca - ly * sa, py = cy + lx * sa + ly * ca;
+                            if (!good(px, py) || mass.liftAt(px, py) !== l0 || !roadClear(px, py, 3) || inReserved(px, py)) ok = false;
+                        }
+                        if (!ok) continue;
+                        const R0 = Math.hypot(w, d) / 2;
+                        if (T.buildings.some(b => Math.hypot(b.x - cx, b.y - cy) < b.rr + R0 + 8)) continue;
+                        if (T.works.some(o2 => Math.hypot(o2.x - cx, o2.y - cy) < R0 + Math.hypot(o2.w, o2.d) / 2 + 20)) continue;
+                        if (T.parks.some(o2 => Math.hypot(o2.cx - cx, o2.cy - cy) < R0 + 40)) continue;
+                        const pts = [[-w / 2, -d / 2], [w / 2, -d / 2], [w / 2, d / 2], [-w / 2, d / 2]].map(c => ({ x: cx + c[0] * ca - c[1] * sa, y: cy + c[0] * sa + c[1] * ca }));
+                        const Wk = { kind: kind, x: cx, y: cy, ang: ang, ca: ca, sa: sa, w: w, d: d, lz: l0, pts: pts, seed: Math.floor(rnd() * 1e6) };
+                        reserved.push(pts); T.works.push(Wk);
+                        const sp = nearestStreetPt(cx, cy);
+                        if (sp) {
+                            const dd = Math.hypot(sp.x - cx, sp.y - cy) || 1, g = { x: cx + (sp.x - cx) / dd * (Math.min(w, d) / 2 + 1), y: cy + (sp.y - cy) / dd * (Math.min(w, d) / 2 + 1) };
+                            Wk.track = addTrack(g, sp);
+                        }
+                        return Wk;
+                    }
+                    return null;
+                };
+                const pw = placeWorks('power', big ? 40 : 26, big ? 28 : 20, big ? 200 : 110, big ? 560 : 340);
+                if (pw && pw.track) { for (let i = 2; i < pw.track.length; i += 4) T.poles.push(pw.track[i]); }
+                placeWorks('sewage', big ? 40 : 26, big ? 30 : 20, big ? 200 : 120, big ? 620 : 380);
+                placeWorks('waste', big ? 36 : 24, big ? 26 : 18, big ? 220 : 130, big ? 640 : 400);
+                if (big) placeWorks('water', 22, 18, 150, 520);
+                if (big && rnd() < 0.65) placeWorks('solar', 64, 36, 240, 720);
+                if (big || r > 1200) {
+                    const hi = [];
+                    for (let k = 0; k < 500; k++) {
+                        const a = rnd() * 6.283, rr = Math.sqrt(rnd()) * r, px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+                        if (!good(px, py) || Math.hypot(px - tp.x, py - tp.y) < 320 || Math.hypot(px - tp.x, py - tp.y) > 1800) continue;
+                        if (inReserved(px, py) || !roadClear(px, py, 20)) continue;
+                        hi.push({ x: px, y: py, z: mass.zAt(px, py) });
+                    }
+                    hi.sort((a, b) => b.z - a.z);
+                    const want = big ? 3 + Math.floor(rnd() * 2) : 2;
+                    for (const h of hi) {
+                        if (T.turbines.length >= want) break;
+                        if (T.turbines.some(o2 => Math.hypot(o2.x - h.x, o2.y - h.y) < 90)) continue;
+                        if (T.works.some(o2 => Math.hypot(o2.x - h.x, o2.y - h.y) < 60)) continue;
+                        T.turbines.push({ x: h.x, y: h.y, lz: mass.liftAt(h.x, h.y), ph: rnd() * 6.283, sp: 0.9 + rnd() * 0.25 });
+                    }
                 }
             }
             // FIELDS on the open ground behind the town
@@ -11737,6 +11976,108 @@
         // ('live'): cars driving about, boats bobbing in their berths and
         // swinging on their moorings.
         function townLight() { return Math.round(townLightLevel() * 5) / 5; }
+        // TOWN TRAFFIC — each car runs errands: it drives off, pulls in at a house
+        // or shop, stays a while, and sets off again, sometimes turning into the
+        // next street. By day nearly every car is out and about; in the evening
+        // fewer, and at night almost none (they stay parked outside their houses).
+        function carActivity() {
+            const h = ((GAME.simTime || 43200) / 3600) % 24;
+            if (h >= 7 && h < 19) return 1;
+            if (h >= 19 && h < 22) return 1 - (h - 19) / 3 * 0.92;
+            if (h >= 5 && h < 7) return 0.08 + (h - 5) / 2 * 0.92;
+            return 0.05;
+        }
+        function carRnd(m) { m.seed = (m.seed * 16807) % 2147483647; return m.seed / 2147483647; }
+        function townCarPrep(T) {
+            if (T._cp) return T._cp;
+            const cum = T.streets.map(s => { const c = [0]; for (let i = 1; i < s.pts.length; i++) c.push(c[i - 1] + Math.hypot(s.pts[i].x - s.pts[i - 1].x, s.pts[i].y - s.pts[i - 1].y)); return c; });
+            const stops = T.streets.map(() => []);
+            for (const b of T.buildings) {
+                if (b.type === 'church' || b.type === 'boatshed') continue;
+                let best = null;
+                T.streets.forEach((s, si) => s.pts.forEach((q, i) => { const d = Math.hypot(q.x - b.x, q.y - b.y); if (d < s.w / 2 + b.rr + 14 && (!best || d < best.dd)) best = { si: si, i: i, dd: d }; }));
+                if (!best) continue;
+                const s = T.streets[best.si], i = best.i, a = s.pts[Math.max(0, i - 1)], c = s.pts[Math.min(s.pts.length - 1, i + 1)];
+                const dir = Math.atan2(c.y - a.y, c.x - a.x), nx = -Math.sin(dir), ny = Math.cos(dir);
+                const d = cum[best.si][i];
+                if (d < 6 || d > s.len - 6) continue;
+                stops[best.si].push({ d: d, side: ((b.x - s.pts[i].x) * nx + (b.y - s.pts[i].y) * ny) > 0 ? 1 : -1 });
+            }
+            const links = [];
+            for (let i = 0; i < T.streets.length; i++) for (let j = i + 1; j < T.streets.length; j++) {
+                const A = T.streets[i], B = T.streets[j], lim = Math.max(A.w, B.w) + 4;
+                let bd = Infinity, ia = 0, ib = 0;
+                for (let a = 0; a < A.pts.length; a++) for (let b = 0; b < B.pts.length; b++) { const d = Math.hypot(A.pts[a].x - B.pts[b].x, A.pts[a].y - B.pts[b].y); if (d < bd) { bd = d; ia = a; ib = b; } }
+                if (bd < lim) links.push({ a: i, da: cum[i][ia], b: j, db: cum[j][ib] });
+            }
+            return (T._cp = { stops: stops, links: links });
+        }
+        function planCar(T, m, cp) {
+            const here = m.si, s = T.streets[here], R = () => carRnd(m);
+            const stopOn = (si, notNear) => {
+                const st = cp.stops[si], L = T.streets[si].len;
+                for (let k = 0; k < 6; k++) {
+                    const c = st.length ? st[Math.floor(R() * st.length)] : { d: L * (0.1 + 0.8 * R()), side: R() < 0.5 ? 1 : -1 };
+                    if (Math.abs(c.d - notNear) > 18) return c;
+                }
+                return null;
+            };
+            const links = cp.links.filter(l => l.a === here || l.b === here);
+            if (links.length && R() < 0.6) {
+                const l = links[Math.floor(R() * links.length)], other = l.a === here ? l.b : l.a;
+                const dj = l.a === here ? l.da : l.db, dfrom = l.a === here ? l.db : l.da, tgt = stopOn(other, dfrom);
+                if (tgt) { m.legs = [{ si: here, d: dj }, { si: other, from: dfrom, d: tgt.d, side: tgt.side }]; return; }
+            }
+            const tgt = stopOn(here, m.d) || { d: m.d < s.len / 2 ? s.len - 8 : 8, side: 1 };
+            m.legs = [{ si: here, d: tgt.d, side: tgt.side }];
+        }
+        function stepCar(T, m) {
+            const now = GAME.time, cp = townCarPrep(T);
+            if (m.st === undefined) {
+                const s = T.streets[m.si], st = cp.stops[m.si];
+                const stp = st.length ? st[Math.floor(carRnd(m) * st.length)] : { d: s.len * (0.1 + 0.8 * carRnd(m)), side: 1 };
+                m.d = stp.d; m.dir = 1; m.lat = stp.side * (s.w / 2 - 0.95); m.st = 'park'; m.sp = 0; m.legs = [];
+                m.until = now + carRnd(m) * 2400; m.lt = now;
+            }
+            const dt = Math.min(600, now - m.lt); m.lt = now;
+            if (dt <= 0) return;
+            if (m.st !== 'drive') {
+                if (now < m.until) return;
+                if (m.st === 'park') {
+                    if (m.h > carActivity()) { m.until = now + 600; return; } // stays in for the night
+                    planCar(T, m, cp);
+                }
+                m.st = 'drive';
+            }
+            const s = T.streets[m.si], leg = m.legs[0];
+            if (!leg) { m.st = 'park'; m.until = now + 900; return; }
+            const rem = leg.d - m.d, dist = Math.abs(rem), last = m.legs.length === 1;
+            m.dir = rem >= 0 ? 1 : -1;
+            // pull away gently, ease off before the turn, slow right down to park
+            const want = Math.min(m.v, (last ? 0.03 : 0.06) + dist * (last ? 0.012 : 0.02));
+            m.sp += Math.max(-m.v * 0.05 * dt, Math.min(m.v * 0.012 * dt, want - m.sp));
+            const latT = last && dist < 16 ? leg.side * (s.w / 2 - 0.95) : -m.dir * s.w * 0.2;
+            m.lat += (latT - m.lat) * Math.min(1, 0.045 * dt);
+            const stp = m.sp * dt;
+            if (stp >= dist) {
+                m.d = leg.d; m.legs.shift(); m.sp = 0;
+                if (m.legs.length) { const nx = m.legs[0]; m.si = nx.si; m.d = nx.from; m.lat = 0; m.st = 'wait'; m.until = now + 40 + carRnd(m) * 140; }
+                else { m.st = 'park'; m.lat = leg.side * (s.w / 2 - 0.95); m.until = now + 1200 + carRnd(m) * 4800; }
+            } else m.d += m.dir * stp;
+        }
+        function carPose(T, m) {
+            const s = T.streets[m.si], at = pointAt(s.pts, Math.max(0, Math.min(s.len, m.d))), nx = -Math.sin(at.dir), ny = Math.cos(at.dir);
+            return { x: at.x + nx * m.lat, y: at.y + ny * m.lat, ang: at.dir + (m.dir < 0 ? Math.PI : 0), col: m.col, lz: at.lz, moving: m.st === 'drive' && m.sp > 0.005 };
+        }
+        // A cylinder standing on the ground: shaded side, lit top.
+        function tCyl(x, y, r, z0, z1, lz, col, top) {
+            const ring = (z) => { const R = []; for (let k = 0; k < 14; k++) { const a = k / 14 * 6.283; R.push(townPt(x + Math.cos(a) * r, y + Math.sin(a) * r, lz + z)); } return R; };
+            const lo = ring(z0), hi = ring(z1);
+            const g = CTX.createLinearGradient(townPt(x - r, y + r, lz).x, 0, townPt(x + r, y - r, lz).x, 0);
+            g.addColorStop(0, shadeColor(col, 14)); g.addColorStop(0.55, shadeColor(col, -10)); g.addColorStop(1, shadeColor(col, -34));
+            CTX.fillStyle = g; CTX.beginPath(); hullPts(lo.concat(hi)).forEach((q, i) => i ? CTX.lineTo(q.x, q.y) : CTX.moveTo(q.x, q.y)); CTX.closePath(); CTX.fill();
+            polyFill(hi, top || shadeColor(col, 18));
+        }
         // a tree from the forest's own sprites, standing in a street or garden
         function drawTownTree(t, S) {
             if (!TREE_SPR.made) makeTreeSprites();
@@ -11789,11 +12130,7 @@
             const P = townPt;
             if (live) {
                 CTX.save();
-                const mv = T.movers.map(m => {
-                    const s = T.streets[m.si], L = s.len, ph = (t * m.v + m.o) % (2 * L), fwd = ph < L, d = fwd ? ph : 2 * L - ph;
-                    const at = pointAt(s.pts, d), ang = at.dir + (fwd ? 0 : Math.PI), o = s.w * 0.2;
-                    return { x: at.x + Math.cos(ang - Math.PI / 2) * o, y: at.y + Math.sin(ang - Math.PI / 2) * o, ang: ang, col: m.col, lz: at.lz };
-                }).filter(c => onScr(c.x, c.y, c.lz));
+                const mv = T.movers.map(m => { stepCar(T, m); return (m._pose = carPose(T, m)); }).filter(c => onScr(c.x, c.y, c.lz));
                 const sun = sunArg || treeSun();
                 if (sun && sun.k > 0.05 && S >= 0.85 && mv.length) {
                     CTX.beginPath();
@@ -11805,7 +12142,7 @@
                     CTX.fillStyle = `rgba(22,30,44,${0.3 * sun.k})`; CTX.fill();
                 }
                 const items = [];
-                for (const c of mv) items.push({ k: key(c.x, c.y, c.lz), f: () => drawCar(c, S, tl > 0), car: c });
+                for (const c of mv) items.push({ k: key(c.x, c.y, c.lz), f: () => drawCar(c, S, tl > 0 && c.moving), car: c });
                 const boats = (list, headOf) => { for (const b of list) if (onScr(b.x, b.y, b.lz)) items.push({ k: key(b.x, b.y, b.lz), f: () => drawSmallBoat(b, S, t, headOf(b)) }); };
                 boats(T.berths, b => b.ang);
                 boats(T.moorings, b => GAME.wind.angle + Math.PI + Math.sin(t * 0.004 + b.ph) * 0.25);
@@ -11821,6 +12158,21 @@
                         if (key(bd.x, bd.y, bd.lz) <= it.k) continue;
                         drawBuilding(bd, S, tl);
                     }
+                }
+                for (const tb of (T.turbines || [])) {
+                    if (!onScr(tb.x, tb.y, tb.lz + 30)) continue;
+                    const yaw = GAME.wind.angle + Math.PI, hx = Math.cos(yaw), hy = Math.sin(yaw), px2 = -hy, py2 = hx;
+                    const hub = { x: tb.x + hx * 1.8, y: tb.y + hy * 1.8 };
+                    tBox(tb.x + hx * 0.6, tb.y + hy * 0.6, yaw, 2.4, 1.0, 39.4, 41.6, tb.lz, '#e8ecef', null, '#f8fafc');
+                    const rot = t * 0.035 * tb.sp + tb.ph, hc = P(hub.x, hub.y, tb.lz + 40.5);
+                    CTX.strokeStyle = '#f4f6f8'; CTX.lineCap = 'round';
+                    for (let k = 0; k < 3; k++) {
+                        const a = rot + k * 2.094, tipX = hub.x + px2 * Math.cos(a) * 17, tipY = hub.y + py2 * Math.cos(a) * 17, tz = tb.lz + 40.5 + Math.sin(a) * 17;
+                        const q = P(tipX, tipY, tz);
+                        CTX.lineWidth = Math.max(0.25, 1.1); CTX.beginPath(); CTX.moveTo(hc.x, hc.y); CTX.lineTo(q.x, q.y); CTX.stroke();
+                    }
+                    CTX.fillStyle = '#dfe4e8'; CTX.beginPath(); CTX.arc(hc.x, hc.y, Math.max(0.3, 0.9), 0, Math.PI * 2); CTX.fill();
+                    if (tl > 0 && (t % 120) < 60) { const r2 = P(tb.x, tb.y, tb.lz + 42); CTX.fillStyle = '#ff3b30'; CTX.beginPath(); CTX.arc(r2.x, r2.y, Math.max(0.3, 0.8), 0, Math.PI * 2); CTX.fill(); }
                 }
                 if (S > 1.2) for (const tg of T.tlights) {
                     if (!onScr(tg.x, tg.y, tg.lz)) continue;
@@ -11883,9 +12235,34 @@
                     polyFill([W2(ox - 4, oy - 3), W2(ox + 4, oy - 3), W2(ox + 4, oy + 3), W2(ox - 4, oy + 3)], '#e9d8a8');
                 }
             }
+            for (const w of (T.works || [])) {
+                if (!onScr(w.x, w.y, w.lz)) continue;
+                const Q = (lx, ly) => P(w.x + lx * w.ca - ly * w.sa, w.y + lx * w.sa + ly * w.ca, w.lz);
+                polyFill(poly(w.pts, w.lz), w.kind === 'solar' ? '#a7c48a' : (w.kind === 'waste' ? '#b9b2a4' : '#c9c3b6'));
+                if (w.kind === 'sewage' && S > 0.8) polyFill([Q(-w.w / 2 + 2, w.d / 2 - 9), Q(-w.w / 2 + 16, w.d / 2 - 9), Q(-w.w / 2 + 16, w.d / 2 - 2), Q(-w.w / 2 + 2, w.d / 2 - 2)], '#71907a'); // the aeration tank
+                if (w.kind === 'waste' && S > 0.8) {
+                    // the tip: a heap of spoil and rubbish
+                    const hx = w.w * 0.22, hy = -w.d * 0.12, R = [];
+                    for (let k = 0; k < 12; k++) { const a = k / 12 * 6.283; R.push(Q(hx + Math.cos(a) * 8 * (0.8 + 0.25 * Math.sin(k * 2.3 + w.seed)), hy + Math.sin(a) * 6)); }
+                    polyFill(R, '#8f877a');
+                    const R2 = []; for (let k = 0; k < 10; k++) { const a = k / 10 * 6.283; R2.push(P(w.x + (hx + Math.cos(a) * 4.5) * w.ca - (hy + Math.sin(a) * 3.2) * w.sa, w.y + (hx + Math.cos(a) * 4.5) * w.sa + (hy + Math.sin(a) * 3.2) * w.ca, w.lz + 1.6)); }
+                    polyFill(R2, '#a59c8c');
+                }
+                // the fence round it
+                CTX.strokeStyle = 'rgba(70,74,80,0.85)'; CTX.lineWidth = lw(0.12);
+                CTX.beginPath(); w.pts.forEach((q, i) => { const a = P(q.x, q.y, w.lz + 1.6); i ? CTX.lineTo(a.x, a.y) : CTX.moveTo(a.x, a.y); }); CTX.closePath(); CTX.stroke();
+                if (S > 1.4) { CTX.beginPath(); for (let i = 0; i < 4; i++) { const a = w.pts[i], b = w.pts[(i + 1) % 4], L = Math.hypot(b.x - a.x, b.y - a.y); for (let s = 0; s < L; s += 3) { const px = a.x + (b.x - a.x) * s / L, py = a.y + (b.y - a.y) * s / L, g0 = P(px, py, w.lz), g1 = P(px, py, w.lz + 1.6); CTX.moveTo(g0.x, g0.y); CTX.lineTo(g1.x, g1.y); } } CTX.stroke(); }
+            }
             for (const y2 of T.yards) {
                 if (!onScr(y2.cx, y2.cy, y2.lz)) continue;
                 polyFill(poly(y2.pts, y2.lz), '#c4beb2');
+                if (y2.lanes && S > 1.2) {
+                    // painted queueing lanes
+                    const L0 = y2.lanes;
+                    CTX.strokeStyle = 'rgba(255,255,255,0.75)'; CTX.lineWidth = lw(0.12); CTX.beginPath();
+                    for (let row = 0; row < 4; row++) { const v = 11.25 + row * 7.5, a = P(L0.a.x + L0.v.x * v, L0.a.y + L0.v.y * v, y2.lz), b2 = P(L0.a.x + L0.v.x * v + L0.u.x * 36, L0.a.y + L0.v.y * v + L0.u.y * 36, y2.lz); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); }
+                    CTX.stroke();
+                }
             }
             for (const c of T.courts) {
                 if (!onScr(c.cx, c.cy, c.lz)) continue;
@@ -11936,6 +12313,7 @@
                 if (dash) CTX.setLineDash([]);
             };
             CTX.lineCap = 'butt';
+            for (const tr of (T.tracks || [])) { if (!onScr(tr[0].x, tr[0].y, tr[0].lz) && !onScr(tr[tr.length - 1].x, tr[tr.length - 1].y, tr[tr.length - 1].lz)) continue; strokeS({ pts: tr }, 4.2, '#a89a7c'); strokeS({ pts: tr }, 3.2, '#c7b892'); }
             for (const s of T.streets) strokeS(s, s.w + (s.kind === 'quay' ? 7.4 : 3.4), '#a39c8c');
             for (const s of T.streets) strokeS(s, s.w + (s.kind === 'quay' ? 6.8 : 2.8), s.kind === 'quay' ? '#ddd2bb' : '#d6d0c2');
             for (const s of T.streets) strokeS(s, s.w, s.kind === 'back' ? '#9a958a' : '#727578');
@@ -11984,6 +12362,31 @@
                     for (let s = 1.5; s < pr.len; s += 1.5) { const a = W2(s, -pr.hw, dz(s)), b2 = W2(s, pr.hw, dz(s)); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); }
                     CTX.stroke();
                 }
+            }
+            for (const rp of (T.ramps || [])) {
+                if (!onScr(rp.x, rp.y, 0)) continue;
+                const ca = Math.cos(rp.ang), sa = Math.sin(rp.ang), Q = (a2, o, z) => P(rp.x + ca * a2 - sa * o, rp.y + sa * a2 + ca * o, z);
+                const zT = rp.lz, zW = -0.6;
+                polyFill([Q(-rp.len0, -rp.hw - 0.5, zT), Q(-rp.len0, rp.hw + 0.5, zT), Q(rp.len1, rp.hw + 0.5, zW), Q(rp.len1, -rp.hw - 0.5, zW)], '#8f8a80');
+                polyFill([Q(-rp.len0, -rp.hw, zT + 0.05), Q(-rp.len0, rp.hw, zT + 0.05), Q(rp.len1, rp.hw, zW + 0.05), Q(rp.len1, -rp.hw, zW + 0.05)], '#cfc9bd');
+                polyFill([Q(0, -rp.hw, 0.05), Q(0, rp.hw, 0.05), Q(rp.len1, rp.hw, zW + 0.05), Q(rp.len1, -rp.hw, zW + 0.05)], 'rgba(60,110,140,0.35)'); // wet where the tide covers it
+                if (S > 1.4) { CTX.strokeStyle = 'rgba(90,86,78,0.5)'; CTX.lineWidth = lw(0.06); CTX.beginPath(); for (let a2 = -rp.len0 + 1; a2 < rp.len1; a2 += 1.2) { const z = zT + (zW - zT) * (a2 + rp.len0) / (rp.len0 + rp.len1), u = Q(a2, -rp.hw, z), v2 = Q(a2, rp.hw, z); CTX.moveTo(u.x, u.y); CTX.lineTo(v2.x, v2.y); } CTX.stroke(); }
+            }
+            const Hb = T.harbour;
+            if (Hb && onScr(Hb.cx, Hb.cy, 0)) {
+                const line = (pts, w, col, z) => { CTX.strokeStyle = col; CTX.lineWidth = w; CTX.beginPath(); pts.forEach((q, i) => { const r2 = P(q.x, q.y, z); i ? CTX.lineTo(r2.x, r2.y) : CTX.moveTo(r2.x, r2.y); }); CTX.stroke(); };
+                CTX.lineCap = 'butt'; CTX.lineJoin = 'miter';
+                const W0 = Hb.hw * 2;
+                line(Hb.mole, W0 + 3, 'rgba(244,250,254,0.55)', 0);
+                line(Hb.mole, W0 + 1.2, '#6b6f74', 0);
+                line(Hb.mole, W0 + 0.6, '#8d9196', 1.2);
+                line(Hb.mole, W0, '#cbc4b4', 2.2);
+                if (S > 1.2) {
+                    line(Hb.mole, W0 - 1.2, 'rgba(255,255,255,0.18)', 2.2);
+                    CTX.fillStyle = '#2f3338';
+                    for (const q of Hb.bollards) { const a = P(q.x, q.y, 2.6); CTX.beginPath(); CTX.arc(a.x, a.y, Math.max(0.2, 0.35), 0, Math.PI * 2); CTX.fill(); }
+                }
+                CTX.lineJoin = 'round';
             }
             const Mn = T.marina;
             if (Mn && onScr(Mn.cx, Mn.cy, 0)) {
@@ -12088,6 +12491,63 @@
                 }
             });
             for (const tr of T.trees) if (onScr(tr.x, tr.y, tr.lz)) items.push({ k: key(tr.x, tr.y, tr.lz), f: () => drawTownTree(tr, S) });
+            for (const w of (T.works || [])) {
+                if (!onScr(w.x, w.y, w.lz)) continue;
+                const L = (lx, ly) => ({ x: w.x + lx * w.ca - ly * w.sa, y: w.y + lx * w.sa + ly * w.ca });
+                const add = (lx, ly, f) => { const q = L(lx, ly); items.push({ k: key(q.x, q.y, w.lz), f: () => f(q) }); };
+                const box = (lx, ly, hw, hd, h, col, top, deco) => add(lx, ly, q => tBox(q.x, q.y, w.ang, hw, hd, 0, h, w.lz, col, deco, top));
+                const door = (f, C) => { if (f[4] !== 0 || S < 1.5) return; const len = Math.hypot(f[2] - f[0], f[3] - f[1]), ux = (f[2] - f[0]) / len, uy = (f[3] - f[1]) / len, m = len / 2; polyFill([C(f[0] + ux * (m - 1.6), f[1] + uy * (m - 1.6), 0), C(f[0] + ux * (m + 1.6), f[1] + uy * (m + 1.6), 0), C(f[0] + ux * (m + 1.6), f[1] + uy * (m + 1.6), 3), C(f[0] + ux * (m - 1.6), f[1] + uy * (m - 1.6), 3)], '#6b7280'); };
+                if (w.kind === 'power') {
+                    const big2 = w.w > 30;
+                    box(-w.w * 0.22, -w.d * 0.15, big2 ? 8 : 6, 5, big2 ? 5.5 : 4.5, '#9fb0a4', '#7f9184', door);
+                    if (big2) box(-w.w * 0.22, w.d * 0.22, 8, 4, 5.5, '#9fb0a4', '#7f9184', door);
+                    for (const s of (big2 ? [-0.38, -0.06] : [-0.3])) add(w.w * s, -w.d * 0.15 - 3, q => tCyl(q.x, q.y, 0.45, 5, big2 ? 12 : 9.5, w.lz, '#6b6f75', '#2b2d31'));
+                    for (const s of (big2 ? [0.18, 0.34] : [0.26])) add(w.w * s, w.d * 0.12, q => tCyl(q.x, q.y, big2 ? 3.6 : 2.8, 0, big2 ? 5 : 4, w.lz, '#eef0ee', '#dfe3df'));
+                    add(w.w * 0.3, -w.d * 0.3, q => tBox(q.x, q.y, w.ang, 1.6, 1.2, 0, 2.6, w.lz, '#6e7a86', null, '#5b6670')); // transformer
+                } else if (w.kind === 'sewage') {
+                    for (const s of [-0.12, 0.24]) add(w.w * s, -w.d * 0.12, q => { tCyl(q.x, q.y, Math.min(7, w.d * 0.26), 0, 1.4, w.lz, '#b6b2a8', '#b6b2a8'); tCyl(q.x, q.y, Math.min(6.2, w.d * 0.23), 1.35, 1.45, w.lz, '#5f7f6c', '#5f7f6c'); });
+                    box(w.w * 0.32, w.d * 0.3, 4, 3, 3.2, '#d8d2c4', '#8c8577', door);
+                } else if (w.kind === 'waste') {
+                    box(-w.w * 0.28, w.d * 0.2, 7, 4.5, 5, '#a8b3bb', '#8e99a1');
+                    const cols = ['#1f7a3a', '#1d4ed8', '#eab308', '#9ca3af', '#7c2d12'];
+                    for (let k = 0; k < 5; k++) add(-w.w * 0.1 + k * 3.2, w.d * 0.32, q => tBox(q.x, q.y, w.ang, 1.3, 2.0, 0, 1.6, w.lz, cols[k], null, shadeColor(cols[k], -25)));
+                } else if (w.kind === 'water') {
+                    add(0, 0, q => { tCyl(q.x, q.y, 0.9, 0, 12, w.lz, '#c4c9cc'); tCyl(q.x, q.y, 4.6, 12, 17, w.lz, '#b9c8d3', '#d6e0e6'); });
+                    box(w.w * 0.3, w.d * 0.25, 3, 2.5, 3, '#d8d2c4', '#7d8590', door);
+                } else if (w.kind === 'solar') {
+                    // rows of panels tilted to the sun
+                    for (let row = -2; row <= 2; row++) add(0, row * 6.6, q => {
+                        const ca = w.ca, sa = w.sa, R = (lx, ly, z) => P(q.x + lx * ca - ly * sa, q.y + lx * sa + ly * ca, w.lz + z);
+                        polyFill([R(-w.w / 2 + 3, -1.6, 0.6), R(w.w / 2 - 3, -1.6, 0.6), R(w.w / 2 - 3, 1.6, 2.2), R(-w.w / 2 + 3, 1.6, 2.2)], '#28426e');
+                        if (S > 1.4) { CTX.strokeStyle = 'rgba(190,210,235,0.35)'; CTX.lineWidth = lw(0.05); CTX.beginPath(); for (let s = -w.w / 2 + 3; s <= w.w / 2 - 3; s += 2) { const a = R(s, -1.6, 0.6), b2 = R(s, 1.6, 2.2); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); } CTX.stroke(); }
+                    });
+                    box(w.w / 2 - 4, -w.d / 2 + 3, 1.8, 1.4, 2.4, '#e2e5e8', '#9aa3ab'); // inverter hut
+                }
+            }
+            if (S > 0.8 && T.poles && T.poles.length) {
+                const ph = T.poles;
+                for (let i = 0; i < ph.length; i++) {
+                    const q = ph[i];
+                    if (!onScr(q.x, q.y, q.lz)) continue;
+                    items.push({
+                        k: key(q.x, q.y, q.lz), f: () => {
+                            const a = P(q.x, q.y, q.lz), b2 = P(q.x, q.y, q.lz + 8);
+                            CTX.strokeStyle = '#6b5236'; CTX.lineWidth = lw(0.18); CTX.beginPath(); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); CTX.stroke();
+                            const nx = ph[Math.min(ph.length - 1, i + 1)], pv = ph[Math.max(0, i - 1)], dx = nx.x - pv.x, dy = nx.y - pv.y, dl = Math.hypot(dx, dy) || 1, ox = -dy / dl * 1.1, oy = dx / dl * 1.1;
+                            const c0 = P(q.x - ox, q.y - oy, q.lz + 7.6), c1 = P(q.x + ox, q.y + oy, q.lz + 7.6);
+                            CTX.beginPath(); CTX.moveTo(c0.x, c0.y); CTX.lineTo(c1.x, c1.y); CTX.stroke();
+                            if (i + 1 < ph.length) {
+                                // the wires to the next pole, sagging a little
+                                CTX.strokeStyle = 'rgba(30,32,36,0.55)'; CTX.lineWidth = lw(0.04); CTX.beginPath();
+                                for (const s of [-1, 1]) { const a0 = P(q.x + ox * s, q.y + oy * s, q.lz + 7.6), a1 = P(nx.x + ox * s, nx.y + oy * s, nx.lz + 7.6), m = P((q.x + nx.x) / 2 + ox * s, (q.y + nx.y) / 2 + oy * s, (q.lz + nx.lz) / 2 + 6.6); CTX.moveTo(a0.x, a0.y); CTX.quadraticCurveTo(m.x, m.y, a1.x, a1.y); }
+                                CTX.stroke();
+                            }
+                        }
+                    });
+                }
+            }
+            for (const tb of (T.turbines || [])) if (onScr(tb.x, tb.y, tb.lz + 30)) items.push({ k: key(tb.x, tb.y, tb.lz), f: () => tCyl(tb.x, tb.y, 1.2, 0, 40, tb.lz, '#eef1f3', '#ffffff') });
+            if (T.marina && T.marina.pump && S > 1.2) { const q = T.marina.pump; items.push({ k: key(q.x, q.y, 0.5), f: () => { tBox(q.x, q.y, Math.atan2(T.marina.uy, T.marina.ux), 0.7, 0.5, 0.45, 1.6, 0, '#f4f1ea', null, '#1d4ed8'); } }); }
             if (S > 1.2) {
                 for (const bn of T.benches) if (onScr(bn.x, bn.y, bn.lz)) items.push({ k: key(bn.x, bn.y, bn.lz), f: () => tBox(bn.x, bn.y, bn.ang, 0.9, 0.25, 0.3, 0.48, bn.lz, '#7a5a3a', null, '#94744e') });
                 const post = (x, y, lz, h, col) => { const a = P(x, y, lz), b2 = P(x, y, lz + h); CTX.strokeStyle = col; CTX.lineWidth = lw(0.11); CTX.beginPath(); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); CTX.stroke(); };
@@ -12134,9 +12594,91 @@
             for (const it of items) it.f();
             CTX.restore();
         }
+        function drawCamp(C, pad, sun) {
+            const S = GAME.scale, vs = GAME.vScale || 1;
+            if (S < 0.5) return;
+            const mx = (GAME.width / 2 + (pad || 0)) / S + 70, my = (GAME.height / 2 + (pad || 0)) / S + 90;
+            const onScr = (x, y, lz) => Math.abs(isoX(x, y) - GAME.camera.x) < mx && Math.abs(isoY(x, y) - (lz || 0) * vs - GAME.camera.y) < my;
+            if (!onScr(C.x, C.y, C.lz) && !(C.track && C.track.some((q, i) => i % 6 === 0 && onScr(q.x, q.y, q.lz)))) return;
+            const P = townPt, lw = (m) => Math.max(m, 0.6 / S), key = (x, y, lz) => isoY(x, y) - (lz || 0) * vs;
+            const line = (pts, w, col) => { CTX.strokeStyle = col; CTX.lineWidth = w; CTX.beginPath(); pts.forEach((q, i) => { const a = P(q.x, q.y, q.lz); i ? CTX.lineTo(a.x, a.y) : CTX.moveTo(a.x, a.y); }); CTX.stroke(); };
+            CTX.save(); CTX.lineCap = 'round'; CTX.lineJoin = 'round';
+            if (C.track) { line(C.track, 4.2, '#a89a7c'); line(C.track, 3.2, '#c7b892'); }
+            line(C.path, 1.6, '#e2d6b5');
+            polyFill(C.pts.map(q => P(q.x, q.y, C.lz)), '#b4d58f');
+            for (const pt of C.pitches) { const ca = Math.cos(pt.ang), sa = Math.sin(pt.ang), R = (a2, o) => P(pt.x + ca * a2 - sa * o, pt.y + sa * a2 + ca * o, C.lz); polyFill([R(-4, -3.5), R(4, -3.5), R(4, 3.5), R(-4, 3.5)], 'rgba(150,190,110,0.6)'); }
+            line(C.loop, 4.4, '#a89a7c'); line(C.loop, 3.4, '#d1c29a');
+            line(C.lane, 3.4, '#d1c29a');
+            // the dump point: a concrete pad with a drain
+            { const ca = Math.cos(C.ang), sa = Math.sin(C.ang), R = (a2, o) => P(C.dump.x + ca * a2 - sa * o, C.dump.y + sa * a2 + ca * o, C.lz); polyFill([R(-2.5, -2), R(2.5, -2), R(2.5, 2), R(-2.5, 2)], '#cfc9bd'); const d0 = R(0, 0); CTX.fillStyle = '#3b3f45'; CTX.beginPath(); CTX.arc(d0.x, d0.y, Math.max(0.2, 0.4), 0, Math.PI * 2); CTX.fill(); }
+            for (const f of C.fires) { const q = P(f.x, f.y, f.lz); CTX.fillStyle = '#5a554d'; CTX.beginPath(); CTX.ellipse(q.x, q.y, 0.9, 0.9 * (GAME.viewPitch || 0.5), 0, 0, Math.PI * 2); CTX.fill(); CTX.fillStyle = '#2b2622'; CTX.beginPath(); CTX.ellipse(q.x, q.y, 0.55, 0.55 * (GAME.viewPitch || 0.5), 0, 0, Math.PI * 2); CTX.fill(); }
+            // shadows
+            if (sun && sun.k > 0.05) {
+                if (!TREE_SPR.made) makeTreeSprites();
+                CTX.globalAlpha = 0.6 * sun.k;
+                const sp = TREE_SPR.shadow, pit = GAME.viewPitch || 0.5, sl = Math.hypot(sun.x, sun.y) || 1, dX = isoX(sun.x / sl, sun.y / sl), dY = isoY(sun.x / sl, sun.y / sl);
+                for (const tr of C.trees) { const meta = TREE_SPECIES[tr.si], r = tr.r, reach = Math.min(sl * meta.cmU * r * 0.6, r * 1.05), w = r * 3, h2 = w * pit * 1.2, q = P(tr.x, tr.y, tr.lz); CTX.drawImage(sp, q.x + dX * reach - w / 2, q.y + dY * reach - h2 / 2, w, h2); }
+                CTX.globalAlpha = 1;
+            }
+            const items = [];
+            for (const tr of C.trees) items.push({ k: key(tr.x, tr.y, tr.lz), f: () => drawTownTree(tr, S) });
+            for (const c of C.cars) items.push({ k: key(c.x, c.y, c.lz), f: () => drawCar(c, S, false) });
+            if (S > 0.9) {
+                for (const pt of C.pitches) items.push({
+                    k: key(pt.x, pt.y, pt.lz), f: () => {
+                        const ca = Math.cos(pt.ang), sa = Math.sin(pt.ang), R = (a2, o, z) => P(pt.x + ca * a2 - sa * o, pt.y + sa * a2 + ca * o, pt.lz + z);
+                        if (pt.kind === 'tent') {
+                            // a ridge tent: two sloping sides and the ends
+                            const A = R(-1.4, -1.2, 0), B = R(1.4, -1.2, 0), Cc = R(1.4, 1.2, 0), Dd = R(-1.4, 1.2, 0), r0 = R(-1.4, 0, 1.3), r1 = R(1.4, 0, 1.3);
+                            polyFill([A, B, r1, r0], shadeColor(pt.col, -28));
+                            polyFill([Dd, Cc, r1, r0], shadeColor(pt.col, 6));
+                            polyFill([B, Cc, r1], shadeColor(pt.col, -14)); polyFill([A, Dd, r0], shadeColor(pt.col, -14));
+                        } else if (pt.kind === 'van') {
+                            tBox(pt.x, pt.y, pt.ang, 2.8, 1.1, 0.35, 2.7, pt.lz, pt.col, (f, Cf) => { if (f[5] === 0) return; const len = Math.hypot(f[2] - f[0], f[3] - f[1]), ux = (f[2] - f[0]) / len, uy = (f[3] - f[1]) / len; polyFill([Cf(f[0] + ux * 0.6, f[1] + uy * 0.6, 1.5), Cf(f[2] - ux * 0.6, f[3] - uy * 0.6, 1.5), Cf(f[2] - ux * 0.6, f[3] - uy * 0.6, 2.1), Cf(f[0] + ux * 0.6, f[1] + uy * 0.6, 2.1)], '#3c4b5c'); }, '#fbfbf8');
+                        } else {
+                            tBox(pt.x, pt.y, pt.ang, 2.5, 1.15, 0.45, 2.55, pt.lz, pt.col, (f, Cf) => { if (f[5] === 0) return; const len = Math.hypot(f[2] - f[0], f[3] - f[1]), ux = (f[2] - f[0]) / len, uy = (f[3] - f[1]) / len; polyFill([Cf(f[0] + ux * 0.4, f[1] + uy * 0.4, 1.05), Cf(f[2] - ux * 0.4, f[3] - uy * 0.4, 1.05), Cf(f[2] - ux * 0.4, f[3] - uy * 0.4, 1.3), Cf(f[0] + ux * 0.4, f[1] + uy * 0.4, 1.3)], '#d0743c'); }, '#f2f0ea');
+                            // the awning
+                            polyFill([R(-1.8, 1.15, 2.3), R(1.6, 1.15, 2.3), R(1.6, 3.2, 1.9), R(-1.8, 3.2, 1.9)], 'rgba(46,111,181,0.9)');
+                        }
+                    }
+                });
+                for (const tb of C.tables) items.push({ k: key(tb.x, tb.y, tb.lz), f: () => tBox(tb.x, tb.y, tb.ang, 0.9, 0.5, 0.65, 0.8, tb.lz, '#8a6a48', null, '#a07c56') });
+                items.push({
+                    k: key(C.block.x, C.block.y, C.lz), f: () => {
+                        tBox(C.block.x, C.block.y, C.ang, 7, 3, 0, 3.2, C.lz, '#e6dfcf', (f, Cf, lum) => {
+                            if (f[5] === 0 || S < 1.3) return;
+                            const len = Math.hypot(f[2] - f[0], f[3] - f[1]), ux = (f[2] - f[0]) / len, uy = (f[3] - f[1]) / len;
+                            for (const s of [len * 0.3, len * 0.7]) polyFill([Cf(f[0] + ux * (s - 0.5), f[1] + uy * (s - 0.5), 0), Cf(f[0] + ux * (s + 0.5), f[1] + uy * (s + 0.5), 0), Cf(f[0] + ux * (s + 0.5), f[1] + uy * (s + 0.5), 2.1), Cf(f[0] + ux * (s - 0.5), f[1] + uy * (s - 0.5), 2.1)], '#2f5d7c');
+                        }, '#7b8794');
+                        if (S > 2.2) signText((s, z) => P(C.block.x + Math.cos(C.ang) * s + -Math.sin(C.ang) * -3.05, C.block.y + Math.sin(C.ang) * s + Math.cos(C.ang) * -3.05, C.lz + z), -2, 2, 2.4, 3.0, 'WC', '#1f2937', S);
+                    }
+                });
+                // the dump point's sign post
+                items.push({ k: key(C.dump.x, C.dump.y, C.lz), f: () => { const a = P(C.dump.x, C.dump.y, C.lz), b2 = P(C.dump.x, C.dump.y, C.lz + 2.2); CTX.strokeStyle = '#5b6169'; CTX.lineWidth = lw(0.1); CTX.beginPath(); CTX.moveTo(a.x, a.y); CTX.lineTo(b2.x, b2.y); CTX.stroke(); tBox(C.dump.x, C.dump.y, C.ang, 0.5, 0.05, 1.8, 2.5, C.lz, '#1d4ed8', null, '#1d4ed8'); } });
+            }
+            items.sort((a, b) => a.k - b.k);
+            for (const it of items) it.f();
+            CTX.restore();
+        }
+        function campGlow(C, tl) {
+            const S = GAME.scale;
+            if (S < 0.5) return;
+            for (const f of C.fires) {
+                const q = townPt(f.x, f.y, f.lz + 0.3), fl = 0.8 + 0.2 * Math.sin(GAME.time * 0.3 + f.x);
+                const g = CTX.createRadialGradient(q.x, q.y, 0, q.x, q.y, 6);
+                g.addColorStop(0, `rgba(255,170,70,${0.85 * tl * fl})`); g.addColorStop(0.3, `rgba(255,120,40,${0.35 * tl * fl})`); g.addColorStop(1, 'rgba(255,120,40,0)');
+                CTX.fillStyle = g; CTX.beginPath(); CTX.arc(q.x, q.y, 6, 0, Math.PI * 2); CTX.fill();
+            }
+            for (const pt of C.pitches) if (pt.kind !== 'tent') {
+                const q = townPt(pt.x, pt.y, pt.lz + 1.6), g = CTX.createRadialGradient(q.x, q.y, 0, q.x, q.y, 3);
+                g.addColorStop(0, `rgba(255,214,150,${0.5 * tl})`); g.addColorStop(1, 'rgba(255,214,150,0)');
+                CTX.fillStyle = g; CTX.beginPath(); CTX.arc(q.x, q.y, 3, 0, Math.PI * 2); CTX.fill();
+            }
+        }
         // Street lamps and car headlamps after dark — drawn after the night has
         // fallen over the chart, so they glow instead of being dimmed with it.
         function drawTownNightGlow(island, tl) {
+            if (island.camp) campGlow(island.camp, tl);
             const T = island.townData, S = GAME.scale, vs = GAME.vScale || 1;
             if (!T || S < 0.5) return;
             const mx = (GAME.width / 2) / S + 40, my = (GAME.height / 2) / S + 60;
@@ -12186,8 +12728,9 @@
                 CTX.fillStyle = g2; CTX.beginPath(); CTX.ellipse(gr.x, gr.y, 8, 8 * (GAME.viewPitch || 0.5), 0, 0, Math.PI * 2); CTX.fill();
             }
             if (S > 0.85) for (const m of T.movers) {
-                const s = T.streets[m.si], L = s.len, ph = (GAME.time * m.v + m.o) % (2 * L), fwd = ph < L, at = pointAt(s.pts, fwd ? ph : 2 * L - ph);
-                const ang = at.dir + (fwd ? 0 : Math.PI), o = s.w * 0.2, cx = at.x + Math.cos(ang - Math.PI / 2) * o, cy = at.y + Math.sin(ang - Math.PI / 2) * o;
+                const c = m._pose;
+                if (!c || !c.moving) continue;
+                const ang = c.ang, cx = c.x, cy = c.y, at = c;
                 if (!onScr(cx, cy, at.lz)) continue;
                 // a pool of headlight thrown ahead on the road
                 const f = townPt(cx + Math.cos(ang) * 7, cy + Math.sin(ang) * 7, at.lz);
@@ -12197,6 +12740,71 @@
             }
         }
 
+        // A CAMPGROUND behind a sandy beach on a big island, well away from the
+        // town: a loop road with tents, campervans and caravans round it, an
+        // amenities block (toilets and showers), a dump point for the vans'
+        // waste tanks, fire rings, picnic tables, shade trees, a path to the beach
+        // and a track to town.
+        function buildCamp(mass, x, y, r, rnd, onLand, T) {
+            const Lp = mass.mainLoop, n = Lp.length, bw = mass.beachW;
+            const good = (px, py) => onLand(px, py) && mass.zAt(px, py) > TIDE_RANGE + 0.6;
+            const pick = (a) => a[Math.floor(rnd() * a.length)];
+            const W = 86, D = 56;
+            const tpts = T ? T.streets.flatMap(s => s.pts) : [];
+            const far = (px, py) => tpts.every(q => Math.hypot(q.x - px, q.y - py) > 280) && (!T || (T.works || []).every(w => Math.hypot(w.x - px, w.y - py) > 130) && (T.turbines || []).every(w => Math.hypot(w.x - px, w.y - py) > 80));
+            for (let tries = 0; tries < 90; tries++) {
+                const p0 = Lp[Math.floor(rnd() * n)];
+                if (Math.hypot(p0.x - x, p0.y - y) > r * 1.05 || mass.rockAt(p0.x, p0.y) > 0.5) continue;
+                const vx = -p0.nx, vy = -p0.ny, ux = -vy, uy = vx, off = bw + 14 + D / 2, cx = p0.x + vx * off, cy = p0.y + vy * off;
+                if (!far(cx, cy)) continue;
+                const l0 = mass.liftAt(cx, cy);
+                let ok = true;
+                for (let i = 0; i <= 6 && ok; i++) for (let j = 0; j <= 4 && ok; j++) { const lu = (i / 6 - 0.5) * W, lv = (j / 4 - 0.5) * D, px = cx + ux * lu + vx * lv, py = cy + uy * lu + vy * lv; if (!good(px, py) || mass.liftAt(px, py) !== l0) ok = false; }
+                if (!ok) continue;
+                const at = (u, v) => ({ x: cx + ux * u + vx * v, y: cy + uy * u + vy * v });
+                const C = { x: cx, y: cy, lz: l0, ux: ux, uy: uy, vx: vx, vy: vy, W: W, D: D, ang: Math.atan2(uy, ux), pitches: [], fires: [], tables: [], trees: [], cars: [] };
+                C.pts = [at(-W / 2, -D / 2), at(W / 2, -D / 2), at(W / 2, D / 2), at(-W / 2, D / 2)];
+                const lw2 = W / 2 - 14, ld2 = D / 2 - 13, sq = (c) => Math.pow(Math.abs(c), 0.45) * Math.sign(c);
+                C.loop = [];
+                for (let k = 0; k <= 28; k++) { const a = k / 28 * 6.283; C.loop.push(at(sq(Math.cos(a)) * lw2, sq(Math.sin(a)) * ld2)); }
+                C.loop.forEach(q => q.lz = l0);
+                C.gate = at(0, D / 2);
+                C.lane = [at(0, ld2), at(0, D / 2)]; C.lane.forEach(q => q.lz = l0);
+                for (let k = 0; k < 24; k++) {
+                    const a = (k + 0.5) / 24 * 6.283, cu = sq(Math.cos(a)), cv = sq(Math.sin(a));
+                    const u = cu * (lw2 + 7), v = cv * (ld2 + 7);
+                    if (Math.abs(u) > W / 2 - 3.5 || Math.abs(v) > D / 2 - 3.5) continue;
+                    if (Math.abs(u) < 5 && v > 0) continue; // the way in
+                    if (rnd() < 0.18) continue;
+                    const q = at(u, v), ang = Math.atan2(cy - q.y, cx - q.x), roll = rnd();
+                    const kind = roll < 0.5 ? 'tent' : (roll < 0.78 ? 'van' : 'caravan');
+                    C.pitches.push({ x: q.x, y: q.y, lz: l0, ang: ang, kind: kind, col: kind === 'tent' ? pick(['#e8572e', '#2f7d4f', '#f2b134', '#2f6db5', '#7a3e9d', '#d9d4c7']) : pick(['#f4f4f0', '#eae6da', '#dfe8ee']) });
+                    if (kind !== 'van' && rnd() < 0.6) { const c = { x: q.x + Math.cos(ang + 1.57) * 3.6, y: q.y + Math.sin(ang + 1.57) * 3.6 }; C.cars.push({ x: c.x, y: c.y, ang: ang, col: pick(CAR_COLS), lz: l0 }); }
+                    if (rnd() < 0.3) { const f = { x: q.x + Math.cos(ang) * 4.2, y: q.y + Math.sin(ang) * 4.2, lz: l0 }; C.fires.push(f); }
+                    else if (rnd() < 0.35) { const tb = { x: q.x + Math.cos(ang) * 4, y: q.y + Math.sin(ang) * 4, lz: l0, ang: ang }; C.tables.push(tb); }
+                }
+                C.block = at(0, -2);
+                C.dump = at(8, D / 2 - 5);
+                for (let s = -W / 2 + 4; s <= W / 2 - 4; s += 9) for (const e of [-1, 1]) if (rnd() < 0.55) { const q = at(s, e * (D / 2 - 1.8)); C.trees.push({ x: q.x, y: q.y, lz: l0, si: rnd() < 0.3 ? 1 : 0, vi: Math.floor(rnd() * 12), r: 2.2 + rnd() * 1.2, hs: 0.9 + rnd() * 0.25 }); }
+                for (let s = -D / 2 + 8; s <= D / 2 - 8; s += 9) for (const e of [-1, 1]) if (rnd() < 0.55) { const q = at(e * (W / 2 - 1.8), s); C.trees.push({ x: q.x, y: q.y, lz: l0, si: 0, vi: Math.floor(rnd() * 12), r: 2.2 + rnd() * 1.2, hs: 0.9 + rnd() * 0.25 }); }
+                C.trees.forEach(t2 => { const spc = TREE_SPECIES[t2.si]; t2.vi = t2.vi % (spc.cols.length * spc.shapes); });
+                // the beach path, and the track to town
+                const bp = [at(0, -D / 2), { x: p0.x + p0.nx * -bw * 0.4, y: p0.y + p0.ny * -bw * 0.4 }];
+                C.path = resampleLine(bp, 5); C.path.forEach(q => q.lz = mass.liftAt(q.x, q.y));
+                if (T && tpts.length) {
+                    let best = null, bd = Infinity;
+                    for (const q of tpts) { const d = Math.hypot(q.x - C.gate.x, q.y - C.gate.y); if (d < bd) { bd = d; best = q; } }
+                    if (best && bd < 1600) {
+                        const k = Math.ceil(bd / 12), pts = [];
+                        let okT = true;
+                        for (let i = 0; i <= k && okT; i++) { const px = C.gate.x + (best.x - C.gate.x) * i / k, py = C.gate.y + (best.y - C.gate.y) * i / k; if (!onLand(px, py) || (T.buildings.some(b => Math.hypot(b.x - px, b.y - py) < b.rr + 2) && i < k - 1)) okT = false; else pts.push({ x: px, y: py, lz: mass.liftAt(px, py) }); }
+                        if (okT) C.track = pts;
+                    }
+                }
+                return C;
+            }
+            return null;
+        }
         // Everything that stands ON a piece of land: trees, a village, a pier.
         function finishIsland(x, y, r, mass, rnd, o) {
             const onLand = (px, py) => mass.isLand(px, py) && Math.hypot(px - x, py - y) < r * 1.05;
@@ -12232,6 +12840,14 @@
                 }
             }
 
+            // a campground on some of the bigger islands
+            let camp = null;
+            if (r > 1000 && !o.isIslet && !o.noCamp && rnd() < 0.7) camp = buildCamp(mass, x, y, r, rnd, onLand, townT);
+            if (camp) {
+                mass.clearPolys.push(camp.pts.map(q => ({ x: camp.x + (q.x - camp.x) * 1.15, y: camp.y + (q.y - camp.y) * 1.15 })));
+                for (const q of (camp.track || [])) mass.clear.push({ x: q.x, y: q.y, r: 6 });
+                for (const q of camp.path) mass.clear.push({ x: q.x, y: q.y, r: 4 });
+            }
             // keep the woods off the village: houses, lanes, fields, landmarks and the pier
             for (const b of buildings) mass.clear.push({ x: b.x, y: b.y, r: Math.max(b.w, b.d) * 0.75 + 4 });
             if (townT) {
@@ -12243,6 +12859,10 @@
                 for (const c of townT.courts) mass.clearPolys.push(c.pts);
                 for (const c of townT.parks) mass.clearPolys.push(c.pts);
                 for (const c of townT.yards) mass.clearPolys.push(c.pts);
+                for (const w of (townT.works || [])) mass.clearPolys.push(w.pts.map(q => ({ x: w.x + (q.x - w.x) * 1.35, y: w.y + (q.y - w.y) * 1.35 })));
+                for (const tr of (townT.tracks || [])) for (const q of tr) mass.clear.push({ x: q.x, y: q.y, r: 6 });
+                for (const tb of (townT.turbines || [])) mass.clear.push({ x: tb.x, y: tb.y, r: 14 });
+                for (const rp of (townT.ramps || [])) mass.clear.push({ x: rp.x - Math.cos(rp.ang) * rp.len0, y: rp.y - Math.sin(rp.ang) * rp.len0, r: 16 });
                 for (const q of townT.pools) mass.clear.push({ x: q.x, y: q.y, r: 9 });
             }
             for (const f of fields) mass.clearPolys.push(f.pts);
@@ -12269,7 +12889,7 @@
                 peakHeight: mass.summits.length ? mass.summits[0].h : null,
                 spotHeights: mass.summits.filter(s2 => Math.hypot(s2.x - x, s2.y - y) < r * 1.05),
                 reefMarks: mass.rocks, trees: trees, shrubs: shrubs, grass: grass,
-                buildings: buildings, lanes: lanes, fields: fields, pier: pier, town: town, landmarks: landmarks, townData: townT
+                buildings: buildings, lanes: lanes, fields: fields, pier: pier, town: town, landmarks: landmarks, townData: townT, camp: camp
             };
         }
 
@@ -14182,7 +14802,7 @@
                 let near = GAME.scale >= 0.5;
                 let rad = 5 / GAME.scale, sz = 2.4 / GAME.scale; // smaller pinpoint lights
                 GAME.islands.forEach(island => {
-                    if (island.townData && !aboveHorizon(isoY(island.pos.x, island.pos.y))) drawTownNightGlow(island, townGlow);
+                    if ((island.townData || island.camp) && !aboveHorizon(isoY(island.pos.x, island.pos.y))) drawTownNightGlow(island, townGlow);
                     if (island.townData && GAME.scale > 0.9) return; // close in, the windows themselves are lit
                     if (!island.buildings || !island.buildings.length) return;
                     if (aboveHorizon(isoY(island.pos.x, island.pos.y))) return; // stay below horizon
