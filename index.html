@@ -743,16 +743,30 @@
             font-size: 14px;
         }
 
-        /* Static message bar — newest message on the left, no scrolling */
+        /* Scrolling message strip — messages run in from the right and scroll
+           left; recent ones keep cycling until new ones arrive */
         .ticker-content {
-            display: flex;
-            align-items: center;
-            gap: 36px;
-            padding-left: 12px;
+            position: relative;
+            height: 100%;
             overflow: hidden;
             white-space: nowrap;
             flex: 1;
             min-width: 0;
+        }
+        .ticker-track {
+            position: absolute;
+            left: 0;
+            top: 0;
+            height: 100%;
+            display: flex;
+            align-items: center;
+            will-change: transform;
+        }
+        .ticker-track .ticker-item {
+            margin-right: 56px;
+        }
+        .ticker-track .ticker-item.fresh {
+            font-weight: bold;
         }
 
         #incident-ticker > .win-bar {
@@ -778,24 +792,13 @@
             animation: tickerIn 0.25s ease-out;
         }
 
-        .ticker-item:first-child {
-            font-weight: bold;
-        }
-
-        .ticker-item:nth-child(n+2) {
-            opacity: 0.55;
+        .ticker-item.repeat {
+            opacity: 0.6;
         }
 
         @keyframes tickerIn {
-            from {
-                opacity: 0;
-                transform: translateY(8px);
-            }
-
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
+            from { opacity: 0; }
+            to { opacity: 1; }
         }
 
         .ticker-item.good {
@@ -1606,9 +1609,11 @@
     </div>
 
     <div id="incident-ticker">
-        <div class="ticker-content" id="ticker-text">
-            <!-- Items injected here -->
-            <span class="ticker-item">Welcome to Miniature Yacht Races. Weather is fair.</span>
+        <div class="ticker-content">
+            <div class="ticker-track" id="ticker-text">
+                <!-- Items injected here -->
+                <span class="ticker-item">Welcome to Miniature Yacht Races. Weather is fair.</span>
+            </div>
         </div>
     </div>
 
@@ -3056,29 +3061,57 @@
 
         function notify(msg, type = 'neutral') {
             NOTIFY_QUEUE.push({ text: `[${new Date().toLocaleTimeString()}] ${msg}`, type: type });
-            // Don't let a backlog build up faster than it can be read
-            if (NOTIFY_QUEUE.length > 8) NOTIFY_QUEUE.splice(0, NOTIFY_QUEUE.length - 8);
+            // Don't let a backlog build up faster than it can be read (collisions
+            // are never the ones dropped)
+            while (NOTIFY_QUEUE.length > 8) {
+                const k = NOTIFY_QUEUE.findIndex(n => !/^\[[^\]]*\] COLLISION/.test(n.text));
+                NOTIFY_QUEUE.splice(k < 0 ? 0 : k, 1);
+            }
         }
 
+        // THE MESSAGE STRIP SCROLLS: messages run in from the right edge and travel
+        // left at a steady reading speed (a little quicker when a backlog builds).
+        // When nothing new is waiting, the last few messages come round again,
+        // dimmed, so the strip never sits empty.
+        const TICKER = { x: null, t: 0, recent: [] };
         function pumpNotifications() {
-            if (NOTIFY_QUEUE.length === 0) return;
-            let now = performance.now();
-            if (now - lastNotifyShown < 4000) return; // each message holds the front for at least 4s
-            lastNotifyShown = now;
-
-            const ticker = document.getElementById('ticker-text');
-            if (!ticker) return;
-
-            const n = NOTIFY_QUEUE.shift();
-            let span = document.createElement('span');
-            span.className = `ticker-item ${n.type}`;
-            span.textContent = n.text;
-
-            // Newest first, no scrolling
-            ticker.insertBefore(span, ticker.firstChild);
-            while (ticker.children.length > 4) {
-                ticker.removeChild(ticker.lastChild);
+            const track = document.getElementById('ticker-text');
+            if (!track) return;
+            const box = track.parentElement, W = box.clientWidth;
+            const now = performance.now(), el = TICKER.t ? Math.min(300, now - TICKER.t) : 0;
+            TICKER.t = now;
+            if (!W) return; // strip minimised or hidden: messages wait in the queue
+            if (TICKER.x === null) TICKER.x = W;
+            const add = (text, cls) => {
+                const s = document.createElement('span');
+                s.className = 'ticker-item ' + cls;
+                s.textContent = text;
+                track.appendChild(s);
+            };
+            // room at the right-hand end for the next message?
+            const end = TICKER.x + track.scrollWidth;
+            if (end < W) {
+                if (NOTIFY_QUEUE.length) {
+                    const n = NOTIFY_QUEUE.shift();
+                    add(n.text, n.type + ' fresh');
+                    TICKER.recent.push(n);
+                    if (TICKER.recent.length > 6) TICKER.recent.shift();
+                } else if (TICKER.recent.length) {
+                    const n = TICKER.recent[(TICKER.rep = ((TICKER.rep || 0) + 1) % TICKER.recent.length)];
+                    add(n.text, n.type + ' repeat');
+                } else if (end < 0) {
+                    TICKER.x = W; // only the welcome line: run it through again
+                }
             }
+            const pace = 75 + Math.min(4, NOTIFY_QUEUE.length) * 30; // px per second
+            TICKER.x -= pace * el / 1000;
+            // drop messages that have run off the left edge
+            const first = track.firstElementChild;
+            if (first && first.nextElementSibling && TICKER.x + first.nextElementSibling.offsetLeft < 0) {
+                TICKER.x += first.nextElementSibling.offsetLeft;
+                track.removeChild(first);
+            }
+            track.style.transform = 'translateX(' + TICKER.x.toFixed(1) + 'px)';
         }
 
         function changeWeather() {
@@ -3284,7 +3317,7 @@
         // Built by a script from the race organisers' routes and real place names.
         // This copy of the game's version: the Windows app's package.json and the
         // published version.json must say the same (prepare.js / manifest.js check)
-        const GAME_VERSION = '1.8.1';
+        const GAME_VERSION = '1.8.2';
 
         const LOCATIONS = {
             sydneyHobart: {
@@ -5582,6 +5615,26 @@
                         }
                         aiSlow = Math.min(aiSlow, 0.55);
                     }
+                    // KEEP A LOOKOUT: a vessel on (or near) her course inside about
+                    // 250 m and closing — bear away from it and ease off, so a yacht
+                    // never sails into a ferry or a launch.
+                    {
+                        const hx = Math.cos(aiHdg), hy = Math.sin(aiHdg);
+                        const scenes = (GAME.emergencies || []).map(E => ({ type: 'scene', pos: E.pos, alt: 0 }));
+                        for (const v of GAME.support.concat(scenes)) {
+                            const R = VESSEL_R[v.type];
+                            if (!R || v.alt) continue;
+                            const dx = v.pos.x - this.pos.x, dy = v.pos.y - this.pos.y, d = Math.hypot(dx, dy);
+                            if (d > 260 || d < 0.01) continue;
+                            const ahead = (dx * hx + dy * hy) / d;           // 1 = dead ahead
+                            const lat = Math.abs(dx * hy - dy * hx);          // how far off her line
+                            if (ahead < 0.1 || lat > R + 45) continue;
+                            const turn = (dx * hy - dy * hx) > 0 ? 1 : -1;  // turn away from its side
+                            const urg = Math.min(1, (260 - d) / 200);
+                            aiHdg += turn * (0.35 + 0.6 * urg) * (1 - lat / (R + 46));
+                            aiSlow = Math.min(aiSlow, 1 - 0.5 * urg);
+                        }
+                    }
                     // after a bump, open the gap for a few seconds rather than re-converge
                     if (this.evasiveUntil && GAME.time < this.evasiveUntil && this.evasiveFrom) {
                         let away = this.pos.copy().sub(this.evasiveFrom);
@@ -5808,6 +5861,23 @@
             }
 
             draw() {
+                if (!this.sinkT) return this.drawBody();
+                const k = (GAME.time - this.sinkT) / 3000;
+                if (k >= 1) return; // gone to the bottom
+                CTX.save();
+                CTX.globalAlpha *= Math.max(0, 1 - k * k);
+                CTX.translate(0, k * 6 * (GAME.vScale || 1)); // settling lower in the water
+                this.drawBody();
+                CTX.restore();
+                // air and bubbles breaking the surface round her
+                const x = isoX(this.pos.x, this.pos.y), y = isoY(this.pos.x, this.pos.y), pz = GAME.viewPitch || 0.5;
+                CTX.strokeStyle = `rgba(255,255,255,${0.5 * (1 - k)})`; CTX.lineWidth = 0.6;
+                for (let i = 0; i < 3; i++) {
+                    const r = ((GAME.time * 0.05 + i * 7) % 20) + 4;
+                    CTX.beginPath(); CTX.ellipse(x, y, r, r * pz * 1.4, 0, 0, Math.PI * 2); CTX.stroke();
+                }
+            }
+            drawBody() {
                 // (The old world-anchored "bubble steam" trail was removed — it left a
                 // tube of stationary bubbles behind the boat. The animated divergent
                 // wake below is boat-anchored and always flowing.)
@@ -7875,7 +7945,7 @@
                 // Ambient traffic (fishing boats, cabin cruisers, ferries) — cruise
                 // well clear of the racing fleet (never within 1000 m of a yacht).
                 this.seed = Math.random() * 100;
-                this.cruiseSpeed = type === 'ferry' ? 17 : (type === 'cruiser' ? 13 : 6); // knots
+                this.cruiseSpeed = type === 'ferry' ? 17 : (type === 'cruiser' ? 13 : (type === 'coastguard' ? 70 : 6)); // knots (the coast guard: on the race's own speed scale)
                 this.destIsland = null;   // island-hopping: current destination port
                 this.fromIsland = null;   // last port (so it picks a different next one)
                 this.moorUntil = 0;       // sits at the pier until this frame
@@ -7892,12 +7962,83 @@
                 // own station-keeping AI.
                 if (this.rescueTarget) return;
 
+                if (this.type === 'coastguard') {
+                    // On station, or flat out to an emergency and standing by there
+                    // (circling the raft) until the crew are safe; then back on station.
+                    const E = this.emerg;
+                    if (E && E.done && GAME.time - E.doneT > 900) this.emerg = null;
+                    let tx, ty, full;
+                    if (this.emerg) {
+                        const a = GAME.time * 0.004 * this.slot + (this.slot > 0 ? 0 : Math.PI);
+                        tx = E.pos.x + Math.cos(a) * 70; ty = E.pos.y + Math.sin(a) * 70; full = true;
+                    } else {
+                        const live = GAME.boats.filter(b => !b.finished && b.status === 'Racing');
+                        if (live.length) {
+                            let cx = 0, cy = 0; for (const b of live) { cx += b.pos.x; cy += b.pos.y; }
+                            cx /= live.length; cy /= live.length;
+                            let spread = 0; for (const b of live) spread = Math.max(spread, Math.hypot(b.pos.x - cx, b.pos.y - cy));
+                            const a = this.cgSlot * Math.PI * 2 / 3 + GAME.time * 0.00005, r = Math.min(4000, spread + 900);
+                            this.station = { x: cx + Math.cos(a) * r, y: cy + Math.sin(a) * r };
+                        }
+                        tx = this.station.x; ty = this.station.y; full = false;
+                    }
+                    const dx = tx - this.pos.x, dy = ty - this.pos.y, d = Math.hypot(dx, dy);
+                    const vmax = (full ? this.cruiseSpeed : 40) * GAME.speedUnit * GAME.yachtPace;
+                    let want = Math.atan2(dy, dx);
+                    // feel round land: try headings either side if the way ahead is shoal
+                    for (const off of [0, 0.5, -0.5, 1, -1, 1.5, -1.5]) {
+                        const h2 = want + off;
+                        if (waterDepthAt(this.pos.x + Math.cos(h2) * 120, this.pos.y + Math.sin(h2) * 120) > 2.5) { want = h2; break; }
+                    }
+                    const spd = d < 40 && !full ? 0 : Math.min(vmax, Math.max(vmax * 0.25, d * 0.004));
+                    this.cgSp = (this.cgSp || 0) + (spd - (this.cgSp || 0)) * Math.min(1, 0.02 * dt);
+                    let da = want - this.heading; while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
+                    if (this.cgSp > vmax * 0.05) this.heading += da * Math.min(1, 0.05 * dt);
+                    else this.heading += Math.sin(GAME.time * 0.01 + this.seed) * 0.0008; // swinging gently on station
+                    this.vel = new Vector2(Math.cos(this.heading), Math.sin(this.heading)).mult(this.cgSp * dt);
+                    this.pos.add(this.vel);
+                    if (this.cgSp > vmax * 0.4 && Math.random() < 0.6) GAME.particles.push({ x: this.pos.x - Math.cos(this.heading) * 11, y: this.pos.y - Math.sin(this.heading) * 11, vx: (Math.random() - 0.5), vy: (Math.random() - 0.5), size: 2.5, life: 14 + Math.random() * 10 });
+                    return;
+                }
                 if (this.type === 'official') {
                     // Anchored on station — just a gentle swing
                     this.heading += Math.sin(GAME.time * 0.01 + this.pos.x * 0.001) * 0.0008;
                     return;
                 }
 
+                if (this.type === 'heli' && this.rescueE) {
+                    // RESCUE: fly in fast, slow to a hover over the raft at ~40 m, winch
+                    // the crew up one at a time, then climb away to the shore.
+                    const E = this.rescueE, KT = GAME.speedUnit * GAME.yachtPace;
+                    if (!this.rescueState) { this.rescueState = 'in'; this.speed = 120 * KT; this.bank = 0; }
+                    let want = this.heading, wantSpd = 120 * KT, wantAlt = this.alt;
+                    const dx = E.pos.x - this.pos.x, dy = E.pos.y - this.pos.y, d = Math.hypot(dx, dy);
+                    if (this.rescueState === 'in') {
+                        want = Math.atan2(dy, dx);
+                        wantSpd = Math.min(120 * KT, Math.max(4 * KT, d * 0.006));
+                        wantAlt = d > 1500 ? 260 : 40 + (d / 1500) * 220;
+                        if (d < 18 && this.alt < 50) { this.rescueState = 'winch'; this.winchT = GAME.time; notify(`Rescue helicopter over ${E.boat.name}'s life raft, winching the crew up`, 'warn'); }
+                    } else if (this.rescueState === 'winch') {
+                        want = this.heading; wantSpd = 0; wantAlt = 40;
+                        this.pos.x += dx * 0.05 * dt; this.pos.y += dy * 0.05 * dt; // hold over the raft
+                        const cyc = 260, t = (GAME.time - this.winchT) % cyc;
+                        this.winchK = t < cyc / 2 ? 1 - t / (cyc / 2) : (t - cyc / 2) / (cyc / 2);
+                        const n = Math.floor((GAME.time - this.winchT) / cyc);
+                        if (n > E.lifted) E.lifted = Math.min(E.crew, n);
+                        if (E.lifted >= E.crew) { this.rescueState = 'out'; this.outHdg = this.heading + Math.PI; }
+                    } else {
+                        want = this.outHdg; wantSpd = 120 * KT; wantAlt = 300;
+                        if (d > 7000) this.life = 0;
+                    }
+                    let da = want - this.heading; while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
+                    this.heading += da * Math.min(1, 0.04 * dt);
+                    this.bank = (this.bank || 0) + (Math.max(-0.35, Math.min(0.35, da * 0.8)) - (this.bank || 0)) * 0.05 * dt;
+                    this.speed += (wantSpd - this.speed) * Math.min(1, 0.02 * dt);
+                    this.alt += (wantAlt - this.alt) * Math.min(1, 0.015 * dt);
+                    this.vel = new Vector2(Math.cos(this.heading), Math.sin(this.heading)).mult(this.speed * dt);
+                    this.pos.add(this.vel);
+                    return;
+                }
                 if (this.type === 'heli') {
                     // A FILMING RUN, flown like a helicopter: run in toward the leaders,
                     // settle into a few wide banked orbits round them, then climb away.
@@ -7985,19 +8126,62 @@
                         this.dockUntil = 0;
                         const toGo = this.rdir > 0 ? L - this.rs : this.rs, done = this.rdir > 0 ? this.rs : L - this.rs;
                         let f = Math.max(0.08, Math.min(1, toGo / 340, (done + 25) / 260));
-                        // slow right down for racing yachts in the way
-                        const ahead = pointAt(R.pts, Math.max(0, Math.min(L, this.rs + this.rdir * 160)));
-                        for (const b of GAME.boats) if (Math.hypot(b.pos.x - ahead.x, b.pos.y - ahead.y) < 240 || this.pos.dist(b.pos) < 140) { f = Math.min(f, 0.1); break; }
+                        // GIVE WAY TO THE RACE. Twice a second the ferry looks about 1.5 km
+                        // ahead along its route and works out every yacht's track over the
+                        // same time (straight on at her present speed). It tries speeds from
+                        // a stop to a third faster, and a sidestep off its line of up to
+                        // 300 m (deep water only, less near the berths), and keeps the least
+                        // change that holds every yacht at least FERRY_GAP metres off.
+                        const FERRY_GAP = 350, room = Math.max(0.25, Math.min(1, done / 500, toGo / 500));
+                        this.foff = this.foff || 0;
+                        if (!this.giveT || GAME.time >= this.giveT) {
+                            this.giveT = GAME.time + 30;
+                            const yachts = GAME.boats.filter(b => !b.finished && b.status !== 'DNF' && this.pos.dist(b.pos) < 3500);
+                            let pick = { s: 1, o: 0, gap: Infinity };
+                            if (yachts.length) {
+                                const vRef = Math.max(vmax * 0.5, f * vmax), H = Math.min(4000, 1500 / vRef), N = 14;
+                                const ptAt = (d, off) => {
+                                    const q = pointAt(R.pts, Math.max(0, Math.min(L, d)));
+                                    return { x: q.x - Math.sin(q.dir) * off, y: q.y + Math.cos(q.dir) * off };
+                                };
+                                let best = null;
+                                for (const s of [1, 1.35, 0.6, 0.3, 0]) for (const o0 of [0, 140, -140, 300, -300]) {
+                                    const o = o0 * room;
+                                    let gap = Infinity, wet = true;
+                                    for (let i = 0; i <= N && wet; i++) {
+                                        const t = H * i / N;
+                                        // the sidestep eases across over the first part of the look-ahead
+                                        const oo = this.foff + (o - this.foff) * Math.min(1, i / 4);
+                                        const q = ptAt(this.rs + this.rdir * s * f * vmax * t, oo);
+                                        if (Math.abs(oo) > 20 && waterDepthAt(q.x, q.y) < 4) wet = false;
+                                        for (const b of yachts) gap = Math.min(gap, Math.hypot(b.pos.x + b.vel.x * t - q.x, b.pos.y + b.vel.y * t - q.y));
+                                    }
+                                    if (!wet) continue;
+                                    const cost = Math.abs(s - 1) * 1.2 + Math.abs(o0) / 300 + Math.abs(o - this.foff) / 600 + (gap >= FERRY_GAP ? 0 : 10 + (FERRY_GAP - gap) / 10);
+                                    if (!best || cost < best.cost) best = { cost: cost, s: s, o: o, gap: gap };
+                                }
+                                if (best) pick = best;
+                            }
+                            this.giveS = pick.s; this.giveO = pick.o; this.giveGap = pick.gap;
+                        }
+                        const gs = this.giveS === undefined ? 1 : this.giveS;
+                        f = gs > 1 ? Math.max(f, Math.min(1, f * gs) * gs) : f * gs;
+                        // the sidestep eases across (briskly if a yacht is already close)
+                        const oRate = (this.giveGap < FERRY_GAP ? 1.6 : 0.6) * dt;
+                        this.foff += Math.max(-oRate, Math.min(oRate, (this.giveO || 0) - this.foff));
                         this.fsp = this.fsp || 0;
-                        this.fsp += Math.max(-vmax * 0.02 * dt, Math.min(vmax * 0.006 * dt, f * vmax - this.fsp));
+                        this.fsp += Math.max(-vmax * 0.03 * dt, Math.min(vmax * 0.008 * dt, f * vmax - this.fsp));
                         this.rs += this.rdir * this.fsp * dt;
                         if (this.rs >= L || this.rs <= 0) {
                             this.rs = Math.max(0, Math.min(L, this.rs)); this.rdir = -this.rdir; this.fsp = 0;
                             this.dockUntil = GAME.time + 900 + Math.random() * 900;
                         }
                         const at = pointAt(R.pts, this.rs);
-                        this.pos.x = at.x; this.pos.y = at.y;
-                        const want = at.dir + (this.rdir > 0 ? 0 : Math.PI);
+                        const px0 = this.pos.x, py0 = this.pos.y;
+                        this.pos.x = at.x - Math.sin(at.dir) * this.foff; this.pos.y = at.y + Math.cos(at.dir) * this.foff;
+                        // head where she is actually going (along the route plus any sidestep)
+                        const mvx = this.pos.x - px0, mvy = this.pos.y - py0;
+                        const want = (mvx * mvx + mvy * mvy > 0.0004) ? Math.atan2(mvy, mvx) : at.dir + (this.rdir > 0 ? 0 : Math.PI);
                         this.heading += angDiff(this.heading, want) * Math.min(1, 0.03 * dt);
                         this.vel = new Vector2(Math.cos(this.heading), Math.sin(this.heading)).mult(this.fsp * dt);
                         if (this.fsp > vmax * 0.3 && Math.random() < 0.5) GAME.particles.push({ x: this.pos.x - Math.cos(this.heading) * 24, y: this.pos.y - Math.sin(this.heading) * 24, vx: (Math.random() - 0.5), vy: (Math.random() - 0.5), size: 3, life: 16 + Math.random() * 12 });
@@ -8323,31 +8507,62 @@
                     const fillPoly = (pts, col) => { CTX.fillStyle = col; CTX.beginPath(); pts.forEach((p, i) => i ? CTX.lineTo(p.x, p.y) : CTX.moveTo(p.x, p.y)); CTX.closePath(); CTX.fill(); };
                     // True scale (1 unit = 1m): hull spans ~1.9*L. Sized realistically
                     // against the now true-scale yachts — bigger than a yacht, but not 5x.
+                    const isFerry = this.type === 'ferry', isCru = this.type === 'cruiser';
                     let fl = 1.5 * vs, L, W;
-                    if (this.type === 'ferry') { L = 24; W = 7; }       // ~46m ferry
-                    else if (this.type === 'cruiser') { L = 8; W = 2.6; } // ~15m cabin cruiser
-                    else { L = 9.5; W = 3.2; }                           // ~18m trawler
-                    // shadow
-                    CTX.fillStyle = 'rgba(8,20,45,0.28)';
-                    CTX.beginPath(); CTX.ellipse(sx + 4, sy + 6, L, W * 0.7, Math.atan2(isoY(cosH, sinH), isoX(cosH, sinH)), 0, Math.PI * 2); CTX.fill();
-                    // sculpted, shaded hull sides + deck (same lighting as the yachts)
-                    const hullRing = (sc, lift) => [PP(L * sc, 0, lift), PP(L * 0.4 * sc, -W * sc, lift), PP(-L * 0.92 * sc, -W * 0.8 * sc, lift), PP(-L * sc, 0, lift), PP(-L * 0.92 * sc, W * 0.8 * sc, lift), PP(L * 0.4 * sc, W * sc, lift)];
-                    let wlRing = hullRing(0.82, fl * 0.08), dkRing = hullRing(1.0, fl), hCtr = PP(0, 0, fl * 0.5);
-                    for (let i = 0; i < wlRing.length; i++) {
-                        let j = (i + 1) % wlRing.length;
-                        let mx = (wlRing[i].x + wlRing[j].x) / 2, my2 = (wlRing[i].y + wlRing[j].y) / 2;
-                        let ex = wlRing[j].x - wlRing[i].x, ey = wlRing[j].y - wlRing[i].y;
-                        let nx = ey, ny = -ex;
-                        if ((mx - hCtr.x) * nx + (my2 - hCtr.y) * ny < 0) { nx = -nx; ny = -ny; }
-                        let nl = Math.hypot(nx, ny) || 1, lum = (nx / nl) * -0.55 + (ny / nl) * -0.84;
-                        CTX.fillStyle = shadeColor(this.hullCol, Math.round(-46 + lum * 44));
-                        CTX.strokeStyle = CTX.fillStyle; CTX.lineWidth = 0.6;
-                        CTX.beginPath(); CTX.moveTo(wlRing[i].x, wlRing[i].y); CTX.lineTo(wlRing[j].x, wlRing[j].y); CTX.lineTo(dkRing[j].x, dkRing[j].y); CTX.lineTo(dkRing[i].x, dkRing[i].y); CTX.closePath(); CTX.fill(); CTX.stroke();
+                    if (isFerry) { L = 24; W = 7; fl = 2.4 * vs; }       // ~48 m ro-ro ferry, high-sided
+                    else if (isCru) { L = 8; W = 2.6; }                  // ~16 m motor cruiser
+                    else { L = 9.5; W = 3.2; }                           // ~19 m trawler
+                    // a soft contact shadow, close under the hull
+                    CTX.fillStyle = 'rgba(8,20,45,0.2)';
+                    CTX.beginPath(); CTX.ellipse(sx + 1.5, sy + 2.5, L * 0.95, W * 0.6, Math.atan2(isoY(cosH, sinH), isoX(cosH, sinH)), 0, Math.PI * 2); CTX.fill();
+                    // Hull plan: the ferry is blunt and square-sterned; the others have a fine bow
+                    const hullRing = isFerry
+                        ? (sc, lift) => [PP(L * sc, -W * 0.38 * sc, lift), PP(L * 0.72 * sc, -W * sc, lift), PP(-L * sc, -W * sc, lift), PP(-L * sc, W * sc, lift), PP(L * 0.72 * sc, W * sc, lift), PP(L * sc, W * 0.38 * sc, lift)]
+                        : (sc, lift) => [PP(L * sc, 0, lift), PP(L * 0.4 * sc, -W * sc, lift), PP(-L * 0.92 * sc, -W * 0.8 * sc, lift), PP(-L * sc, 0, lift), PP(-L * 0.92 * sc, W * 0.8 * sc, lift), PP(L * 0.4 * sc, W * sc, lift)];
+                    // a dark, saturated hull (so it reads as a hull against a pale deck)
+                    const hullC = isFerry ? '#23364f' : (isCru ? '#1f3a5f' : this.hullCol);
+                    let hCtr = PP(0, 0, fl * 0.5);
+                    const sides = (ringA, ringB, col, base) => {
+                        for (let i = 0; i < ringA.length; i++) {
+                            let j = (i + 1) % ringA.length;
+                            let mx = (ringA[i].x + ringA[j].x) / 2, my2 = (ringA[i].y + ringA[j].y) / 2;
+                            let ex = ringA[j].x - ringA[i].x, ey = ringA[j].y - ringA[i].y;
+                            let nx = ey, ny = -ex;
+                            if ((mx - hCtr.x) * nx + (my2 - hCtr.y) * ny < 0) { nx = -nx; ny = -ny; }
+                            let nl = Math.hypot(nx, ny) || 1, lum = (nx / nl) * -0.55 + (ny / nl) * -0.84;
+                            CTX.fillStyle = shadeColor(col, Math.round(base + lum * 40));
+                            CTX.strokeStyle = CTX.fillStyle; CTX.lineWidth = 0.15;
+                            CTX.beginPath(); CTX.moveTo(ringA[i].x, ringA[i].y); CTX.lineTo(ringA[j].x, ringA[j].y); CTX.lineTo(ringB[j].x, ringB[j].y); CTX.lineTo(ringB[i].x, ringB[i].y); CTX.closePath(); CTX.fill(); CTX.stroke();
+                        }
+                    };
+                    // the near (camera-facing) edges of a ring, stroked
+                    const nearEdges = (ring, col, w) => {
+                        CTX.strokeStyle = col; CTX.lineWidth = w; CTX.beginPath();
+                        for (let i = 0; i < ring.length; i++) { let j = (i + 1) % ring.length; let ex = ring[j].x - ring[i].x, ey = ring[j].y - ring[i].y; let mx = (ring[i].x + ring[j].x) / 2, my2 = (ring[i].y + ring[j].y) / 2; let nx = ey, ny = -ex; if ((mx - hCtr.x) * nx + (my2 - hCtr.y) * ny < 0) { ny = -ny; } if (ny > 0) { CTX.moveTo(ring[i].x, ring[i].y); CTX.lineTo(ring[j].x, ring[j].y); } }
+                        CTX.stroke();
+                    };
+                    let wlRing = hullRing(0.9, fl * 0.05), bandRing = hullRing(0.99, fl * 0.62), dkRing = hullRing(1.0, fl);
+                    sides(wlRing, bandRing, hullC, -30);
+                    // white sheer band along the top of the topsides (not on the trawler)
+                    sides(bandRing, dkRing, this.type === 'fishing' ? shadeColor(hullC, 18) : '#f4f6f9', -14);
+                    if (isFerry) nearEdges(wlRing, '#b3402b', 0.45); // red boot-top at the waterline
+                    if (this.type === 'fishing') nearEdges(dkRing, '#b5652b', 0.3); // rusty gunwale
+                    fillPoly(dkRing, isFerry ? '#5b6573' : (this.type === 'fishing' ? '#b99a6a' : '#eef1f4'));
+                    if (isFerry) {
+                        // the open car deck forward, with lane lines
+                        fillPoly([PP(L * 0.9, -W * 0.5, fl), PP(L * 0.9, W * 0.5, fl), PP(-L * 0.1, W * 0.62, fl), PP(-L * 0.1, -W * 0.62, fl)], '#8a94a1');
+                        CTX.strokeStyle = 'rgba(240,240,230,0.55)'; CTX.lineWidth = 0.2; CTX.beginPath();
+                        for (const s2 of [-0.2, 0.2]) { const a1 = PP(L * 0.85, W * s2, fl), a2 = PP(-L * 0.08, W * s2, fl); CTX.moveTo(a1.x, a1.y); CTX.lineTo(a2.x, a2.y); }
+                        CTX.stroke();
                     }
-                    fillPoly(dkRing, this.type === 'fishing' ? '#c9ad79' : '#e9eef4'); // timber deck for fishers, light for others
+                    if (isCru) {
+                        // teak cockpit aft and a white swim platform off the stern
+                        fillPoly([PP(-L * 0.45, -W * 0.7, fl), PP(-L * 0.45, W * 0.7, fl), PP(-L * 0.95, W * 0.6, fl), PP(-L * 0.95, -W * 0.6, fl)], '#c8a26b');
+                        fillPoly([PP(-L, -W * 0.55, fl * 0.35), PP(-L, W * 0.55, fl * 0.35), PP(-L * 1.12, W * 0.55, fl * 0.35), PP(-L * 1.12, -W * 0.55, fl * 0.35)], '#f8fafc');
+                    }
 
                     // shaded box helper (superstructure): cabins, bridges, funnels
-                    const box = (bcx, bcz, hl, hw, base, ht, col, winCol) => {
+                    const box = function (bcx, bcz, hl, hw, base, ht, col, winCol) {
                         const ring = (lift) => [PP(bcx + hl, bcz + hw, lift), PP(bcx + hl, bcz - hw, lift), PP(bcx - hl, bcz - hw, lift), PP(bcx - hl, bcz + hw, lift)];
                         let baseR = ring(base), topR = ring(base + ht), ctr = PP(bcx, bcz, base + ht * 0.5);
                         for (let i = 0; i < 4; i++) {
@@ -8362,60 +8577,72 @@
                             CTX.strokeStyle = CTX.fillStyle; CTX.lineWidth = 0.5;
                             CTX.beginPath(); CTX.moveTo(baseR[i].x, baseR[i].y); CTX.lineTo(baseR[j].x, baseR[j].y); CTX.lineTo(topR[j].x, topR[j].y); CTX.lineTo(topR[i].x, topR[i].y); CTX.closePath(); CTX.fill(); CTX.stroke();
                         }
-                        if (winCol) { // wraparound window band on the camera-facing walls
-                            let win = ring(base + ht * 0.58);
-                            CTX.strokeStyle = winCol; CTX.lineWidth = Math.max(1, ht * 0.34); CTX.lineCap = 'round';
-                            CTX.beginPath();
-                            for (let i = 0; i < 4; i++) { let j = (i + 1) % 4; let ex = win[j].x - win[i].x, ey = win[j].y - win[i].y; let mx = (win[i].x + win[j].x) / 2, my2 = (win[i].y + win[j].y) / 2; let nx = ey, ny = -ex; if ((mx - ctr.x) * nx + (my2 - ctr.y) * ny < 0) { ny = -ny; } if (ny > 0) { CTX.moveTo(win[i].x, win[i].y); CTX.lineTo(win[j].x, win[j].y); } }
-                            CTX.stroke(); CTX.lineCap = 'butt';
+                        if (winCol) { // wraparound window band(s) on the camera-facing walls
+                            const rows = arguments[8] || [0.58];
+                            for (const rh of rows) {
+                                let win = ring(base + ht * rh);
+                                CTX.strokeStyle = winCol; CTX.lineWidth = Math.max(0.35, ht * (rows.length > 1 ? 0.2 : 0.34)); CTX.lineCap = 'butt';
+                                CTX.beginPath();
+                                for (let i = 0; i < 4; i++) { let j = (i + 1) % 4; let ex = win[j].x - win[i].x, ey = win[j].y - win[i].y; let mx = (win[i].x + win[j].x) / 2, my2 = (win[i].y + win[j].y) / 2; let nx = ey, ny = -ex; if ((mx - ctr.x) * nx + (my2 - ctr.y) * ny < 0) { ny = -ny; } if (ny > 0) { CTX.moveTo(win[i].x, win[i].y); CTX.lineTo(win[j].x, win[j].y); } }
+                                CTX.stroke();
+                            }
                         }
                         fillPoly(topR, shadeColor(col, 10)); // roof
                         CTX.strokeStyle = 'rgba(90,105,125,0.5)'; CTX.lineWidth = 0.5; CTX.stroke();
                     };
 
-                    if (this.type === 'ferry') {
-                        // long white passenger superstructure + upper deck + bridge + funnel
-                        box(-L * 0.04, 0, L * 0.66, W * 0.82, fl, fl * 2.1, '#f2f5f8', 'rgba(40,62,92,0.7)');
-                        box(-L * 0.12, 0, L * 0.46, W * 0.62, fl + fl * 2.1, fl * 1.5, '#e4ebf2', 'rgba(40,62,92,0.7)');
-                        box(L * 0.34, 0, L * 0.14, W * 0.55, fl + fl * 3.6, fl * 1.2, '#dde6ef', 'rgba(30,50,80,0.8)'); // bridge forward
-                        box(-L * 0.42, 0, L * 0.1, W * 0.32, fl + fl * 2.1, fl * 2.0, '#3a4a60', null); // funnel
-                        let ft = PP(-L * 0.42, 0, fl + fl * 4.1); // funnel cap stripe
-                        CTX.fillStyle = '#e0533a';
-                        CTX.beginPath(); CTX.arc(ft.x, ft.y, Math.max(2, W * 0.34), 0, Math.PI * 2); CTX.fill();
-                    } else if (this.type === 'cruiser') {
-                        // sleek motor yacht: low cabin + flybridge + radar arch
-                        box(L * 0.04, 0, L * 0.42, W * 0.66, fl, fl * 1.35, '#f4f7fa', 'rgba(38,70,112,0.78)');
-                        box(L * 0.12, 0, L * 0.24, W * 0.46, fl + fl * 1.35, fl * 0.95, '#fbfdff', 'rgba(38,70,112,0.82)');
-                        // radar arch behind the flybridge
-                        let a1 = PP(-L * 0.12, -W * 0.4, fl + fl * 1.35), a2 = PP(-L * 0.12, W * 0.4, fl + fl * 1.35);
-                        let ak = PP(-L * 0.12, 0, fl + fl * 2.7);
-                        CTX.strokeStyle = '#cdd6e0'; CTX.lineWidth = 1.4;
+                    if (isFerry) {
+                        // a few cars and a van waiting on the car deck
+                        const carCols = ['#c0392b', '#ecf0f1', '#2c3e50', '#7f8c8d', '#2e86c1', '#f1c40f'];
+                        const sd = Math.floor(this.seed * 7);
+                        for (let k = 0; k < 6; k++) {
+                            const lane = (k % 3) - 1, row = Math.floor(k / 3);
+                            box(L * (0.7 - row * 0.32), W * lane * 0.38, 2.1, 0.85, fl, 1.3 * vs, carCols[(k + sd) % carCols.length], null);
+                        }
+                        // passenger superstructure on the after half: two decks of windows
+                        const sH = fl * 1.6;
+                        box(-L * 0.45, 0, L * 0.4, W * 0.9, fl, sH, '#f2f5f8', 'rgba(36,58,88,0.78)', [0.3, 0.72]);
+                        box(-L * 0.5, 0, L * 0.28, W * 0.72, fl + sH, fl * 0.9, '#e8edf3', 'rgba(36,58,88,0.78)');
+                        // full-width bridge at the front of the superstructure
+                        box(-L * 0.1, 0, L * 0.06, W * 0.86, fl + sH, fl * 1.05, '#f4f7fa', 'rgba(22,40,66,0.88)');
+                        // the funnel: company red with a white band and a black top
+                        const fx = -L * 0.72, fb = fl + sH;
+                        box(fx, 0, L * 0.045, W * 0.2, fb, 3 * vs, '#d9432f', null);
+                        box(fx, 0, L * 0.046, W * 0.205, fb + 1.6 * vs, 0.5 * vs, '#f4f6f9', null);
+                        box(fx, 0, L * 0.046, W * 0.205, fb + 3 * vs, 0.45 * vs, '#1c1f24', null);
+                    } else if (isCru) {
+                        // motor cruiser: a long low cabin, a short flybridge and a radar arch
+                        box(L * 0.1, 0, L * 0.5, W * 0.66, fl, fl * 1.3, '#f6f8fa', 'rgba(30,58,96,0.85)');
+                        box(-L * 0.05, 0, L * 0.25, W * 0.5, fl + fl * 1.3, fl * 0.8, '#fbfdff', 'rgba(30,58,96,0.85)');
+                        let a1 = PP(-L * 0.28, -W * 0.45, fl + fl * 1.3), a2 = PP(-L * 0.28, W * 0.45, fl + fl * 1.3);
+                        let ak = PP(-L * 0.28, 0, fl + fl * 2.9);
+                        CTX.strokeStyle = '#e3e9ef'; CTX.lineWidth = 0.45;
                         CTX.beginPath(); CTX.moveTo(a1.x, a1.y); CTX.quadraticCurveTo(ak.x, ak.y, a2.x, a2.y); CTX.stroke();
                     } else {
-                        // fishing trawler: forward wheelhouse, mast with outrigger poles,
-                        // a stern A-frame derrick over the open working deck
-                        box(L * 0.2, 0, L * 0.26, W * 0.62, fl, fl * 2.1, '#dccda6', 'rgba(40,55,75,0.7)');
-                        // mast atop the wheelhouse
-                        let mb = PP(L * 0.2, 0, fl + fl * 2.1), mt = PP(L * 0.18, 0, fl + fl * 5.4);
-                        CTX.strokeStyle = '#6b5a44'; CTX.lineWidth = 1.2;
+                        // fishing trawler: wheelhouse forward, thin mast and outriggers,
+                        // a low wide A-frame over the open working deck aft
+                        box(L * 0.35, 0, L * 0.22, W * 0.6, fl, fl * 2.0, '#f1ece0', 'rgba(36,52,72,0.8)');
+                        let mb = PP(L * 0.35, 0, fl + fl * 2.0), mt = PP(L * 0.33, 0, fl + fl * 5.0);
+                        CTX.strokeStyle = '#3d3a34'; CTX.lineWidth = 0.22;
                         CTX.beginPath(); CTX.moveTo(mb.x, mb.y); CTX.lineTo(mt.x, mt.y); CTX.stroke();
-                        // two outrigger poles angling out and down to the sides
-                        let opL = PP(L * 0.1, -W * 1.7, fl * 0.6), opR = PP(L * 0.1, W * 1.7, fl * 0.6);
-                        CTX.lineWidth = 1; CTX.strokeStyle = '#5e503c';
+                        let opL = PP(L * 0.15, -W * 1.6, fl * 0.8), opR = PP(L * 0.15, W * 1.6, fl * 0.8);
+                        CTX.lineWidth = 0.16;
                         CTX.beginPath(); CTX.moveTo(mt.x, mt.y); CTX.lineTo(opL.x, opL.y); CTX.moveTo(mt.x, mt.y); CTX.lineTo(opR.x, opR.y); CTX.stroke();
-                        // stern A-frame derrick
-                        let g1 = PP(-L * 0.7, -W * 0.6, fl), g2 = PP(-L * 0.7, W * 0.6, fl), gk = PP(-L * 0.5, 0, fl + fl * 2.6);
-                        CTX.strokeStyle = '#534634'; CTX.lineWidth = 1.1;
-                        CTX.beginPath(); CTX.moveTo(g1.x, g1.y); CTX.lineTo(gk.x, gk.y); CTX.lineTo(g2.x, g2.y); CTX.stroke();
+                        let g1 = PP(-L * 0.75, -W * 0.8, fl), g2 = PP(-L * 0.75, W * 0.8, fl), gk1 = PP(-L * 0.6, -W * 0.5, fl + fl * 1.8), gk2 = PP(-L * 0.6, W * 0.5, fl + fl * 1.8);
+                        CTX.strokeStyle = '#3d3a34'; CTX.lineWidth = 0.25;
+                        CTX.beginPath(); CTX.moveTo(g1.x, g1.y); CTX.lineTo(gk1.x, gk1.y); CTX.lineTo(gk2.x, gk2.y); CTX.lineTo(g2.x, g2.y); CTX.stroke();
+                        // net drum and a fish-hold hatch on the working deck
+                        box(-L * 0.55, 0, 0.6, W * 0.45, fl, 0.7 * vs, '#4b6b5a', null);
+                        box(-L * 0.15, 0, L * 0.12, W * 0.35, fl, 0.25 * vs, '#8a7756', null);
                     }
                     CTX.restore();
                     return;
                 }
 
                 // WATERCRAFT (official committee boat / patrol powerboat) — true scale
-                let isOff = this.type === 'official';
-                let L = isOff ? 9 : 7;
-                let W = isOff ? 3 : 2.4;
+                let isOff = this.type === 'official', isCG = this.type === 'coastguard';
+                let L = isOff ? 9 : (isCG ? 11 : 7);
+                let W = isOff ? 3 : (isCG ? 3.4 : 2.4);
                 let cosH = Math.cos(this.heading), sinH = Math.sin(this.heading);
                 const PP = (f, s2, lift) => {
                     let wx = f * cosH - s2 * sinH, wy = f * sinH + s2 * cosH;
@@ -8423,9 +8650,9 @@
                 };
                 let fl = 1.5 * vs;
 
-                CTX.fillStyle = 'rgba(8,20,45,0.3)';
+                CTX.fillStyle = 'rgba(8,20,45,0.2)';
                 CTX.beginPath();
-                CTX.ellipse(sx + 3, sy + 5, L, W * 0.7, Math.atan2(isoY(cosH, sinH), isoX(cosH, sinH)), 0, Math.PI * 2);
+                CTX.ellipse(sx + 1.2, sy + 2, L * 0.92, W * 0.55, Math.atan2(isoY(cosH, sinH), isoX(cosH, sinH)), 0, Math.PI * 2);
                 CTX.fill();
 
                 const fillPoly = (pts, col) => {
@@ -8439,7 +8666,8 @@
                 // ---- 3D HULL: sculpted, shaded sides rising from the waterline to the
                 // deck — same lighting model as the racing yachts so the powerboat reads
                 // as a solid curved hull, not a flat cut-out ----
-                let hullCol = isOff ? '#8f9aaa' : '#7e8a9c';
+                // white committee boat, dark camera boat, navy-tubed coast guard RHIB
+                let hullCol = isOff ? '#f4f6f8' : (isCG ? '#1f2a3c' : '#2b3445');
                 const hullRing = (sc, lift) => [PP(L * sc, 0, lift), PP(L * 0.35 * sc, -W * sc, lift), PP(-L * 0.95 * sc, -W * 0.85 * sc, lift), PP(-L * sc, 0, lift), PP(-L * 0.95 * sc, W * 0.85 * sc, lift), PP(L * 0.35 * sc, W * sc, lift)];
                 let wlRing = hullRing(0.82, fl * 0.08); // waterline (inset, low)
                 let dkRing = hullRing(1.0, fl);         // deck edge (full beam)
@@ -8452,8 +8680,8 @@
                     if ((mx - hCtr.x) * nx + (my2 - hCtr.y) * ny < 0) { nx = -nx; ny = -ny; }
                     let nl = Math.hypot(nx, ny) || 1;
                     let lum = (nx / nl) * -0.55 + (ny / nl) * -0.84; // light from upper-left
-                    let col = shadeColor(hullCol, Math.round(-46 + lum * 44));
-                    CTX.fillStyle = col; CTX.strokeStyle = col; CTX.lineWidth = 0.6;
+                    let col = shadeColor(hullCol, Math.round((isOff ? -30 : -14) + lum * 40));
+                    CTX.fillStyle = col; CTX.strokeStyle = col; CTX.lineWidth = 0.15;
                     CTX.beginPath();
                     CTX.moveTo(wlRing[i].x, wlRing[i].y);
                     CTX.lineTo(wlRing[j].x, wlRing[j].y);
@@ -8461,18 +8689,30 @@
                     CTX.lineTo(dkRing[i].x, dkRing[i].y);
                     CTX.closePath(); CTX.fill(); CTX.stroke();
                 }
-                fillPoly(dkRing, '#f8fafc'); // deck cap
+                if (isOff) { // navy boot-top on the white committee boat
+                    CTX.strokeStyle = '#1e3a5f'; CTX.lineWidth = 0.3; CTX.beginPath();
+                    wlRing.forEach((q, i) => i ? CTX.lineTo(q.x, q.y) : CTX.moveTo(q.x, q.y)); CTX.closePath(); CTX.stroke();
+                }
+                fillPoly(dkRing, isCG ? '#cfd6de' : (isOff ? '#e9edf1' : '#d5dbe2')); // deck
 
-                // service stripe across the bow
-                let st1 = PP(L * 0.7, -W * 0.7, fl), st2 = PP(L * 0.2, W * 0.7, fl);
-                CTX.strokeStyle = this.stripe;
-                CTX.lineWidth = 3;
-                CTX.beginPath(); CTX.moveTo(st1.x, st1.y); CTX.lineTo(st2.x, st2.y); CTX.stroke();
+                // a thin service stripe on the bow (the coast guard's red-and-white slash)
+                let st1 = PP(L * 0.9, -W * 0.75, fl), st2 = PP(L * 0.55, W * 0.75, fl);
+                CTX.lineCap = 'butt';
+                if (isCG) {
+                    CTX.strokeStyle = '#d62828'; CTX.lineWidth = 0.55;
+                    CTX.beginPath(); CTX.moveTo(st1.x, st1.y); CTX.lineTo(st2.x, st2.y); CTX.stroke();
+                    let s3 = PP(L * 0.8, -W * 0.75, fl), s4 = PP(L * 0.45, W * 0.75, fl);
+                    CTX.strokeStyle = '#f8fafc'; CTX.lineWidth = 0.3;
+                    CTX.beginPath(); CTX.moveTo(s3.x, s3.y); CTX.lineTo(s4.x, s4.y); CTX.stroke();
+                } else {
+                    CTX.strokeStyle = this.stripe; CTX.lineWidth = 0.4;
+                    CTX.beginPath(); CTX.moveTo(st1.x, st1.y); CTX.lineTo(st2.x, st2.y); CTX.stroke();
+                }
 
                 // ---- 3D WHEELHOUSE: a tapered box with shaded walls + roof, joining
                 // the deck (replaces the old flat ellipse that floated on the deck) ----
-                let whCol = isOff ? '#e2e8f0' : '#cbd5e1';
-                let whCx = -L * 0.1, whHL = L * 0.3, whHW = W * 0.55, whH = fl * 1.7;
+                let whCol = isOff ? '#dfe5ec' : (isCG ? '#f4f6f9' : '#e8edf2');
+                let whCx = -L * 0.1, whHL = L * 0.3, whHW = W * 0.55, whH = fl * (isOff || isCG ? 1.7 : 1.2);
                 const whRing = (hl, hw, lift) => [PP(whCx + hl, hw, lift), PP(whCx + hl, -hw, lift), PP(whCx - hl, -hw, lift), PP(whCx - hl, hw, lift)];
                 let whBaseRing = whRing(whHL, whHW, fl);
                 let whTopRing = whRing(whHL * 0.82, whHW * 0.82, fl + whH);
@@ -8497,8 +8737,8 @@
                 }
                 // wraparound glass on the camera-facing walls
                 let whWin = whRing(whHL * 0.99, whHW * 0.99, fl + whH * 0.55);
-                CTX.strokeStyle = 'rgba(40,55,78,0.72)';
-                CTX.lineWidth = Math.max(1, whH * 0.4); CTX.lineCap = 'round';
+                CTX.strokeStyle = 'rgba(40,55,78,0.8)';
+                CTX.lineWidth = Math.max(0.35, whH * 0.32); CTX.lineCap = 'butt';
                 CTX.beginPath();
                 for (let i = 0; i < whWin.length; i++) {
                     let j = (i + 1) % whWin.length;
@@ -8513,17 +8753,28 @@
                 fillPoly(whTopRing, shadeColor(whCol, 12));
                 CTX.strokeStyle = 'rgba(100,116,139,0.55)'; CTX.lineWidth = 0.5; CTX.stroke();
 
+                if (isCG) {
+                    // the light bar on the wheelhouse roof, flashing on a call-out
+                    let lb = PP(-L * 0.1, 0, fl + whH + 0.25);
+                    let on = this.emerg && ((GAME.time >> 3) % 2 === 0);
+                    CTX.fillStyle = on ? '#60a5fa' : '#1e3a8a'; CTX.fillRect(lb.x - 0.9, lb.y - 0.35, 0.9, 0.5);
+                    CTX.fillStyle = (this.emerg && !on) ? '#f87171' : '#7f1d1d'; CTX.fillRect(lb.x, lb.y - 0.35, 0.9, 0.5);
+                    if (this.emerg) {
+                        CTX.fillStyle = on ? 'rgba(96,165,250,0.5)' : 'rgba(248,113,113,0.5)';
+                        CTX.beginPath(); CTX.arc(lb.x + (on ? -0.45 : 0.45), lb.y, 1.2, 0, Math.PI * 2); CTX.fill();
+                    }
+                }
                 if (isOff) {
                     // committee flag on a staff
-                    let fp = PP(-L * 0.55, 0, 0);
-                    CTX.strokeStyle = '#f8fafc';
-                    CTX.lineWidth = 1.2;
-                    CTX.beginPath(); CTX.moveTo(fp.x, fp.y); CTX.lineTo(fp.x, fp.y - 16 * vs); CTX.stroke();
+                    let fp = PP(-L * 0.55, 0, fl);
+                    CTX.strokeStyle = '#e2e8f0';
+                    CTX.lineWidth = 0.2;
+                    CTX.beginPath(); CTX.moveTo(fp.x, fp.y); CTX.lineTo(fp.x, fp.y - 8 * vs); CTX.stroke();
                     CTX.fillStyle = '#f97316';
                     CTX.beginPath();
-                    CTX.moveTo(fp.x, fp.y - 16 * vs);
-                    CTX.lineTo(fp.x + 8, fp.y - 13 * vs);
-                    CTX.lineTo(fp.x, fp.y - 10 * vs);
+                    CTX.moveTo(fp.x, fp.y - 8 * vs);
+                    CTX.lineTo(fp.x + 3.5, fp.y - 6.6 * vs);
+                    CTX.lineTo(fp.x, fp.y - 5.2 * vs);
                     CTX.closePath();
                     CTX.fill();
                 }
@@ -8617,11 +8868,38 @@
         // town or two on another island by a route that keeps to water at least
         // a few metres deep (detouring round headlands and islands on the way).
         let FERRY_BUDGET = 0;
+        // The race course (start, then each mark in turn) as legs; ferry routes are
+        // planned to keep RACE_CLEAR metres off it, except close to their own berths
+        // (a town on the course still gets its ferry; it gives way under way instead).
+        let FERRY_RACE = null, FERRY_ENDS = null;
+        const RACE_CLEAR = 600;
+        function raceLegs() {
+            const pts = [];
+            if (GAME.boats && GAME.boats.length) {
+                let sx = 0, sy = 0;
+                for (const b of GAME.boats) { sx += b.pos.x; sy += b.pos.y; }
+                pts.push({ x: sx / GAME.boats.length, y: sy / GAME.boats.length });
+            }
+            for (const m of (GAME.markers || [])) pts.push({ x: m.x, y: m.y });
+            return pts;
+        }
+        function distToLegs(P, x, y) {
+            if (P.length === 1) return Math.hypot(x - P[0].x, y - P[0].y);
+            let best = Infinity;
+            for (let i = 1; i < P.length; i++) {
+                const a = P[i - 1], b = P[i], dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy || 1;
+                const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / l2));
+                best = Math.min(best, Math.hypot(x - a.x - dx * t, y - a.y - dy * t));
+            }
+            return best;
+        }
         function ferrySeaClear(a, b) {
             const L = Math.hypot(b.x - a.x, b.y - a.y), k = Math.max(1, Math.ceil(L / 45));
             for (let i = 0; i <= k; i++) {
                 if (--FERRY_BUDGET < 0) return false;
-                if (waterDepthAt(a.x + (b.x - a.x) * i / k, a.y + (b.y - a.y) * i / k) < 3.5) return false;
+                const x = a.x + (b.x - a.x) * i / k, y = a.y + (b.y - a.y) * i / k;
+                if (waterDepthAt(x, y) < 3.5) return false;
+                if (FERRY_RACE && FERRY_RACE.length && !FERRY_ENDS.some(e => Math.hypot(x - e.x, y - e.y) < RACE_CLEAR + 300) && distToLegs(FERRY_RACE, x, y) < RACE_CLEAR) return false;
             }
             return true;
         }
@@ -8649,8 +8927,12 @@
                     if (seen.has(id)) continue;
                     seen.add(id);
                     const A = a.townData.ferryBerth, B = o.b.townData.ferryBerth;
+                    // first try a route that keeps clear of the race, else any route
+                    FERRY_RACE = raceLegs(); FERRY_ENDS = [A, B];
                     FERRY_BUDGET = 250000;
-                    const mid = ferryPath(A.out, B.out, 3);
+                    let mid = ferryPath(A.out, B.out, 4);
+                    FERRY_RACE = null;
+                    if (!mid) { FERRY_BUDGET = 250000; mid = ferryPath(A.out, B.out, 3); }
                     if (!mid) continue;
                     let pts = [{ x: A.x, y: A.y }, { x: A.out.x, y: A.out.y }].concat(mid.map(q => ({ x: q.x, y: q.y })), [{ x: B.x, y: B.y }]);
                     pts = resampleLine(chaikin(pts, 2, true), 25);
@@ -8663,6 +8945,7 @@
         function spawnSupportFleet() {
             GAME.support = [];
             GAME.rescue = null;
+            GAME.emergencies = [];
             if (GAME.markers.length === 0) return;
             let fin = GAME.markers[GAME.markers.length - 1];
             let prev = GAME.markers.length > 1 ? GAME.markers[GAME.markers.length - 2] : new Vector2(0, 0);
@@ -8680,6 +8963,21 @@
                 p.orbitAng = (i / 3) * Math.PI * 2; // even slots on the ring
                 p.orbitDir = i % 2 === 0 ? 1 : -1;
                 GAME.support.push(p);
+            }
+            // THE COAST GUARD: three rescue boats escort the fleet, each on its own
+            // slot of a ring about a kilometre outside it, ready for an emergency
+            {
+                let cx = 0, cy = 0;
+                for (const b of GAME.boats) { cx += b.pos.x; cy += b.pos.y; }
+                if (GAME.boats.length) { cx /= GAME.boats.length; cy /= GAME.boats.length; }
+                for (let i = 0; i < 3; i++) {
+                    const a = i * Math.PI * 2 / 3;
+                    let sx = cx + Math.cos(a) * 1100, sy = cy + Math.sin(a) * 1100;
+                    for (let tries = 0; tries < 12 && waterDepthAt(sx, sy) < 6; tries++) { sx = cx + Math.cos(a) * (1100 - tries * 80); sy = cy + Math.sin(a) * (1100 - tries * 80); }
+                    const c = new SupportCraft('coastguard', sx, sy);
+                    c.station = { x: sx, y: sy }; c.heading = a + Math.PI / 2; c.cgSlot = i;
+                    GAME.support.push(c);
+                }
             }
             // one camera drone over the pack — two for a big fleet
             for (let i = 0; i < (GAME.fleetSize > 12 ? 2 : 1); i++) GAME.support.push(new SupportCraft('drone', (Math.random() - 0.5) * 600, (Math.random() - 0.5) * 600));
@@ -13870,6 +14168,151 @@
             // --- MISSING CLOSING BRACE FOR generateMap ---
         } // END generateMap
 
+        // Closing speed (knots) of two craft along the line between them, and the
+        // damage it does. (Velocities are per sim step and already include dt.)
+        function impactKts(v1, v2, nx, ny) {
+            const per = GAME.speedUnit * GAME.yachtPace * Math.max(1, GAME.boatDt !== undefined ? GAME.boatDt : (GAME.timeScale > 10 ? GAME.timeScale : 1));
+            const close = -((v1.x - v2.x) * nx + (v1.y - v2.y) * ny); // n points from 2 to 1
+            return Math.max(0, close) / per;
+        }
+        function impactDamage(kts) {
+            // (the fleet sails at 20+ kts, so crossing boats close fast)
+            // a 2 kt brush ~3%, 10 kts ~12%, 20 kts ~29%, 30 kts ~52%, 40+ kts 60%
+            return Math.min(60, 2 + 50 * Math.pow(kts / 30, 1.5));
+        }
+        function hullImpact(b1, b2, nx, ny) {
+            const kts = impactKts(b1.vel, b2.vel, nx, ny);
+            const dmg = Math.round(impactDamage(kts));
+            b1.condition -= dmg; b2.condition -= dmg;
+            b1.lastBumpTime = b2.lastBumpTime = GAME.time;
+            const how = kts < 1 ? 'brushed hulls' : (kts < 3 ? 'collided' : (kts < 6 ? 'collided hard' : 'crashed into each other'));
+            notify(`COLLISION: ${b1.name} and ${b2.name} ${how} at ${kts.toFixed(1)} kts (-${dmg}% condition each)`, kts < 1 ? 'warn' : 'bad');
+            checkHoled(b1, dmg); checkHoled(b2, dmg);
+        }
+        // A yacht running into a ferry, launch or fishing boat: a solid hull she
+        // cannot pass through. She is pushed clear and takes damage by the impact.
+        const VESSEL_R = { ferry: 26, cruiser: 9, fishing: 8, patrol: 7, official: 9, coastguard: 11, scene: 45 };
+
+        // HOLED: a yacht whose hull is wrecked by a hard hit (a big blow that leaves
+        // her under 20%) starts to sink. The crew take to the life raft, a MAYDAY
+        // goes out, the nearest coast guard boats race to the scene and a rescue
+        // helicopter flies in and winches the crew up.
+        function checkHoled(b, dmg) {
+            if (b.sinkT || b.finished) return;
+            if (b.condition <= 0 && dmg >= 15) startSinking(b);
+        }
+        function startSinking(b) {
+            b.condition = 0; b.status = 'DNF'; b.capsized = true; b.sinkT = GAME.time;
+            b.vel = new Vector2(0, 0);
+            const wa = GAME.wind.angle, crew = 4 + Math.floor((b.lengthFt || 40) / 12);
+            const E = {
+                boat: b, crew: crew, lifted: 0, t0: GAME.time, done: false,
+                pos: { x: b.pos.x + Math.cos(wa) * 22, y: b.pos.y + Math.sin(wa) * 22 }, // the raft drifts off downwind
+                debris: Array.from({ length: 14 }, (_, k) => ({ x: b.pos.x + (Math.random() - 0.5) * 34, y: b.pos.y + (Math.random() - 0.5) * 34, r: 0.25 + Math.random() * 0.6, a: Math.random() * Math.PI, c: ['#f1f5f9', '#e2e8f0', '#8b6b4a', '#f97316', '#334155'][k % 5] })),
+                sheen: { x: b.pos.x, y: b.pos.y }
+            };
+            GAME.emergencies = GAME.emergencies || [];
+            GAME.emergencies.push(E);
+            notify(`MAYDAY: ${b.name} is holed and sinking! ${crew} crew in the life raft`, 'bad');
+            // the two nearest coast guard boats
+            const cgs = GAME.support.filter(s => s.type === 'coastguard' && !s.emerg).sort((p2, q) => p2.pos.dist(b.pos) - q.pos.dist(b.pos)).slice(0, 2);
+            cgs.forEach((c, i) => { c.emerg = E; c.slot = i ? 1 : -1; });
+            // and a rescue helicopter, in from the nearest shore
+            let isl = nearestShoalIsland(b.pos), dir = isl ? Math.atan2(isl.pos.y - b.pos.y, isl.pos.x - b.pos.x) : Math.random() * Math.PI * 2;
+            const h = new SupportCraft('heli', b.pos.x + Math.cos(dir) * 5000, b.pos.y + Math.sin(dir) * 5000);
+            h.rescueE = E; h.stripe = '#dc2626'; h.rescueLivery = true; h.alt = 260;
+            h.heading = Math.atan2(b.pos.y - h.pos.y, b.pos.x - h.pos.x);
+            GAME.support.push(h);
+            E.heli = h;
+            notify(`Coast guard: ${cgs.length ? cgs.length + ' rescue boat' + (cgs.length > 1 ? 's' : '') + ' and ' : ''}a rescue helicopter on their way to ${b.name}`, 'warn');
+        }
+        function updateEmergencies() {
+            if (!GAME.emergencies) return;
+            for (const E of GAME.emergencies) {
+                // the raft drifts slowly downwind
+                const wa = GAME.wind.angle, ts = GAME.timeScale;
+                if (E.lifted < E.crew) { E.pos.x += Math.cos(wa) * 0.012 * ts; E.pos.y += Math.sin(wa) * 0.012 * ts; }
+                if (!E.done && E.lifted >= E.crew) {
+                    E.done = true; E.doneT = GAME.time;
+                    notify(`All ${E.crew} crew of ${E.boat.name} are safe aboard the rescue helicopter`, 'good');
+                }
+            }
+            // the scene clears a while after the wreck has gone down and all are safe
+            GAME.emergencies = GAME.emergencies.filter(E => !(E.done && GAME.time - E.doneT > 2400 && GAME.time - E.t0 > 3600));
+        }
+        // the life raft, debris and the rescue winch line
+        function drawEmergencies() {
+            if (!GAME.emergencies) return;
+            const vs = GAME.vScale || 1;
+            for (const E of GAME.emergencies) {
+                // debris and a fuel sheen where she went down
+                const age = GAME.time - E.t0, fade = Math.max(0, 1 - age / 9000);
+                if (fade > 0) {
+                    const x = isoX(E.sheen.x, E.sheen.y), y = isoY(E.sheen.x, E.sheen.y), pz = GAME.viewPitch || 0.5;
+                    CTX.fillStyle = `rgba(190,205,225,${0.18 * fade})`;
+                    CTX.beginPath(); CTX.ellipse(x, y, 26, 26 * pz * 1.4, 0, 0, Math.PI * 2); CTX.fill();
+                }
+                CTX.globalAlpha = fade;
+                for (const d of E.debris) {
+                    const x = isoX(d.x, d.y), y = isoY(d.x, d.y);
+                    CTX.fillStyle = d.c;
+                    CTX.save(); CTX.translate(x, y); CTX.rotate(d.a);
+                    CTX.fillRect(-d.r * 1.6, -d.r * 0.35, d.r * 3.2, d.r * 0.7);
+                    CTX.restore();
+                }
+                CTX.globalAlpha = 1;
+                if (E.lifted < E.crew) {
+                    // the orange canopy life raft, crew still aboard
+                    const x = isoX(E.pos.x, E.pos.y), y = isoY(E.pos.x, E.pos.y), p = GAME.viewPitch || 0.5;
+                    CTX.fillStyle = 'rgba(8,20,45,0.25)';
+                    CTX.beginPath(); CTX.ellipse(x + 1, y + 1.5, 3.6, 3.6 * p * 1.4, 0, 0, Math.PI * 2); CTX.fill();
+                    CTX.fillStyle = '#1f2937';
+                    CTX.beginPath(); CTX.ellipse(x, y, 3.2, 3.2 * p * 1.4, 0, 0, Math.PI * 2); CTX.fill();
+                    CTX.fillStyle = '#f97316';
+                    CTX.beginPath(); CTX.ellipse(x, y - 1.4 * vs, 2.6, 2.6 * p * 1.4, 0, Math.PI, 0); CTX.lineTo(x + 2.6, y - 0.6 * vs); CTX.ellipse(x, y - 0.6 * vs, 2.6, 2.6 * p * 1.4, 0, 0, Math.PI); CTX.closePath(); CTX.fill();
+                    // a flashing strobe on the canopy
+                    if ((GAME.time >> 4) % 4 === 0) { CTX.fillStyle = '#ffffff'; CTX.beginPath(); CTX.arc(x, y - 3.2 * vs, 0.9, 0, Math.PI * 2); CTX.fill(); }
+                }
+                // the winch line from the hovering helicopter
+                const h = E.heli;
+                if (h && h.rescueState === 'winch') {
+                    const x = isoX(E.pos.x, E.pos.y), y = isoY(E.pos.x, E.pos.y);
+                    const hx = isoX(h.pos.x, h.pos.y), hy = isoY(h.pos.x, h.pos.y) - h.alt * vs;
+                    const k = h.winchK || 0; // 0 down .. 1 up
+                    const ly = y - 2 * vs + (hy - y) * k;
+                    CTX.strokeStyle = 'rgba(30,30,30,0.85)'; CTX.lineWidth = 0.5;
+                    CTX.beginPath(); CTX.moveTo(hx, hy); CTX.lineTo(x + (hx - x) * k, ly); CTX.stroke();
+                    CTX.fillStyle = '#facc15';
+                    CTX.beginPath(); CTX.arc(x + (hx - x) * k, ly, 1.1, 0, Math.PI * 2); CTX.fill();
+                }
+            }
+        }
+        function resolveVesselContacts() {
+            for (const v of GAME.support) {
+                const R = VESSEL_R[v.type];
+                if (!R || v.alt) continue;
+                for (const b of GAME.boats) {
+                    if (b.finished || b.status !== 'Racing') continue;
+                    let dx = b.pos.x - v.pos.x, dy = b.pos.y - v.pos.y, d = Math.hypot(dx, dy);
+                    const sep = R + b.visualLength * 0.9;
+                    if (d >= sep) continue;
+                    if (d < 0.001) { dx = 1; dy = 0; d = 1; }
+                    const nx = dx / d, ny = dy / d;
+                    b.pos.x += nx * (sep - d); b.pos.y += ny * (sep - d);
+                    if (GAME.time - (b.lastVesselHit || -999) > 240) {
+                        b.lastVesselHit = GAME.time;
+                        const kts = impactKts(b.vel, v.vel || { x: 0, y: 0 }, nx, ny);
+                        const dmg = Math.round(impactDamage(kts) * 1.3);
+                        b.condition -= dmg;
+                        const what = v.type === 'ferry' ? 'the ferry' : (v.type === 'cruiser' ? 'a motor cruiser' : (v.type === 'fishing' ? 'a fishing boat' : (v.type === 'coastguard' ? 'a coast guard boat' : 'a race official boat')));
+                        notify(`COLLISION: ${b.name} hit ${what} at ${kts.toFixed(1)} kts (-${dmg}% condition)`, 'bad');
+                        checkHoled(b, dmg);
+                    }
+                    b.vel.x *= 0.6; b.vel.y *= 0.6;
+                    b.evasiveUntil = GAME.time + 240; b.evasiveFrom = { x: v.pos.x, y: v.pos.y };
+                }
+            }
+        }
         function resolveCollisions() {
             // ROBUST POSITION BASED DYNAMICS (PBD) SOLVER
             // Solves clusters by relaxing positions.
@@ -13913,15 +14356,16 @@
                             b2.pos.x -= moveX;
                             b2.pos.y -= moveY;
 
-                            // Hull damage with a long cooldown so pile-ups don't retire the fleet
-                            if (iter === 0 &&
-                                GAME.time - (b1.lastBumpTime || -999) > 600 &&
-                                GAME.time - (b2.lastBumpTime || -999) > 600) {
-                                b1.lastBumpTime = GAME.time;
-                                b2.lastBumpTime = GAME.time;
-                                b1.condition -= 6;
-                                b2.condition -= 6;
-                                notify(`${b1.name} and ${b2.name} touched hulls! (-6% condition)`, 'bad');
+                            // HULL DAMAGE BY THE FORCE OF THE IMPACT: the speed the two
+                            // hulls close at along the line between them, in knots. A
+                            // brush costs a little; a hard T-bone can wreck both boats.
+                            if (iter === 0) {
+                                const pair = b1.id < b2.id ? b1.id + '-' + b2.id : b2.id + '-' + b1.id;
+                                GAME.bumpPairs = GAME.bumpPairs || {};
+                                if (GAME.time - (GAME.bumpPairs[pair] || -999) > 240) {
+                                    GAME.bumpPairs[pair] = GAME.time;
+                                    hullImpact(b1, b2, nx, ny);
+                                }
                             }
 
                             // Sailors don't grind hull-to-hull: flag both boats to take
@@ -14114,6 +14558,7 @@
             }
             GAME.boatDt = undefined;
             resolveCollisions(); // PBD, once per frame
+            resolveVesselContacts();
 
             GAME.wildlife.forEach(w => w.update());
             GAME.wildlife = GAME.wildlife.filter(w => w.life > 0);
@@ -14169,7 +14614,7 @@
             }
 
             // Helicopters cruise through the racing area every few minutes
-            if (GAME.state === 'racing' && GAME.time > (GAME.nextHeliTime || 0) && GAME.boats.length && !GAME.support.some(s => s.type === 'heli')) {
+            if (GAME.state === 'racing' && GAME.time > (GAME.nextHeliTime || 0) && GAME.boats.length && !GAME.support.some(s => s.type === 'heli' && !s.rescueE)) {
                 GAME.nextHeliTime = GAME.time + 9000 + Math.random() * 9000;
                 let lead = GAME.boats[0];
                 let ang = Math.random() * Math.PI * 2;
@@ -14179,6 +14624,7 @@
             }
             GAME.support.forEach(s => s.update());
             updateRescue();
+            updateEmergencies();
             GAME.support = GAME.support.filter(s => s.life > 0);
 
             // CONFETTI: while the celebration runs, islands and boats near the
@@ -14726,7 +15172,7 @@
 
             // Support fleet on the water (committee boats & camera powerboats)
             GAME.support.forEach(s => {
-                if (s.type === 'official' || s.type === 'patrol' || s.type === 'fishing' || s.type === 'cruiser' || s.type === 'ferry') s.draw();
+                if (s.type === 'official' || s.type === 'patrol' || s.type === 'fishing' || s.type === 'cruiser' || s.type === 'ferry' || s.type === 'coastguard') s.draw();
             });
 
             let drawList = [...GAME.boats];
@@ -14770,6 +15216,7 @@
             }
             CTX.globalAlpha = 1;
 
+            drawEmergencies();
             // Aircraft above the fleet (helicopters & camera drones)
             GAME.support.forEach(s => {
                 if (s.type === 'heli' || s.type === 'drone') s.draw();
@@ -15454,14 +15901,18 @@
             // its label (500m looked like ~350m). Fold √2 in so a labelled distance is
             // the true distance it spans on the chart.
             const ISO_H = Math.SQRT2;
-            // Spans single metres (zoomed right in) up to thousands of km (zoomed right
-            // out) so the bar always lands near ~180px and switches units instead of
-            // stretching off the screen.
-            const nice = [0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000];
-            // (a real course's chart is reduced: the bar measures the real coast)
-            const rs = (GAME.location && GAME.location.traced && GAME.location.scale) ? GAME.location.scale : 1;
+            // The bar is at YACHT scale: 1 m on it is 1 m of a yacht's hull (hulls
+            // are drawn true to size). A real course's coast is shrunk to fit the
+            // race, but the bar used to measure that real coast, so on a course at
+            // 1:10 its "1 km" was only five yacht lengths long.
+            const rs = 1;
             let targetKm = 180 / (GAME.scale * ISO_H) / 1000 / rs;
-            let km = nice.reduce((p, n) => Math.abs(n - targetKm) < Math.abs(p - targetKm) ? n : p, nice[0]);
+            // The bar stays about the same length and its distance runs on
+            // continuously as you zoom — metre by metre close in, then in hundredths
+            // of a km beyond 10 km. The bar is drawn from the rounded figure, so the
+            // label is always exactly what it spans.
+            const tm = targetKm * 1000;
+            let km = tm < 1 ? Math.max(0.1, Math.round(tm * 10) / 10) / 1000 : (tm < 10000 ? Math.round(tm) / 1000 : Math.round(tm / 10) / 100);
             let w = km * rs * 1000 * GAME.scale * ISO_H;
             let x0 = GAME.width / 2 - w / 2;
             let y0 = GAME.height - 64;
@@ -15485,7 +15936,7 @@
             CTX.textAlign = 'left';
             CTX.fillText('0', x0, y0 - 5);
             CTX.textAlign = 'right';
-            CTX.fillText(km < 1 ? (km * 1000) + ' m' : km + ' km', x0 + w, y0 - 5);
+            CTX.fillText(km < 10 ? (Math.round(km * 10000) / 10).toLocaleString('en') + ' m' : km.toFixed(2) + ' km', x0 + w, y0 - 5);
             CTX.textAlign = 'center';
             CTX.font = 'italic 9px Georgia, serif';
             CTX.fillText('NAUTICAL CHART — MERCATOR PROJECTION', x0 + w / 2, y0 + 15);

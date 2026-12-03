@@ -1,10 +1,10 @@
 {
- "version": "1.8.1",
+ "version": "1.8.2",
  "files": [
   {
    "name": "index.html",
-   "size": 1102852,
-   "sha256": "4b50347897025a373dbfa4dc12c507d4d3a03218e76a9be53f6e3bc8d34733cf"
+   "size": 1135538,
+   "sha256": "ec2e344455c03b1f15d6c2c8b73a7c86ff44c5cf1d6886ce8fae02a4db1531f2"
   },
   {
    "name": "title_bg.png",
